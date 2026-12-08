@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 import argparse
 import asyncio
@@ -132,6 +132,8 @@ class Speaker:
         self._suspend = 0
         self._suspend_req = False
         self._reconnect_req = False
+        self._last_drop = 0.0
+        self._noack_streak = 0
         self._may_connect = asyncio.Event()
         self._may_connect.set()
 
@@ -163,6 +165,11 @@ class Speaker:
     async def run(self) -> None:
         while True:
             await self._may_connect.wait()
+            # Firmware quirk: a fresh LE connection that arrives within a couple of seconds of
+            # the previous disconnect can leave the speaker's BLE UART dead (connected, no ACKs).
+            gap = 5.0 - (time.time() - self._last_drop)
+            if gap > 0:
+                await asyncio.sleep(gap)
             was_suspended = False
             try:
                 addr = self.cfg["ble_uuid"] or None
@@ -187,16 +194,26 @@ class Speaker:
                 log.info("BLE link released for audio")
             except Exception as e:  # noqa: BLE001
                 log.warning("BLE link down: %s", e)
+                if "ACKed" in str(e):
+                    self._noack_streak += 1
             finally:
                 self.d = None
                 self.connected.clear()
                 self.pushing_key = None
+                self._last_drop = time.time()
                 if not was_suspended:
                     self.shown_key = None  # a real drop resets the panel to its own clock face
             await self._may_connect.wait()
             if not was_suspended:
-                await asyncio.sleep(self.backoff)
-                self.backoff = min(60, self.backoff * 2)
+                if self._noack_streak >= 3:
+                    # Connected fine but nothing is ACKed, three times: the firmware's BLE UART is
+                    # hung (power-cycle the speaker). Stop hammering it; retry every 5 minutes.
+                    log.error("speaker BLE UART not responding after %d reconnects — power-cycle the "
+                              "speaker; retrying every 5 min", self._noack_streak)
+                    await asyncio.sleep(300)
+                else:
+                    await asyncio.sleep(self.backoff)
+                    self.backoff = min(60, self.backoff * 2)
 
     async def _on_connected(self) -> None:
         pass  # the main loop re-renders when `connected` is set
@@ -283,6 +300,7 @@ class Speaker:
                         raise ConnectionError(f"chunk {idx} not ACKed")
                     await asyncio.sleep(0.02)
                 self.shown_key = key
+                self._noack_streak = 0
                 log.info("shown %s (%d frames, %d B, %d chunks)", key, len(frames), len(blob), n)
                 return True
             except PushCancelled:
