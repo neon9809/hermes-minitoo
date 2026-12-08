@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Rendered by install.sh: __LABEL__ __HOME__ __REPO__ are substituted.
+       Launched through osascript for the same reason the Hermes gateway is: macOS attributes
+       the Bluetooth permission to the responsible process, and /usr/bin/osascript is what the
+       Hermes gateway's LaunchAgent already had granted. A plain python launch would prompt
+       once more under the python binary's name (and re-prompt after every python upgrade). -->
+  <key>Label</key>
+  <string>__LABEL__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/osascript</string>
+    <string>-l</string>
+    <string>JavaScript</string>
+    <string>-e</string>
+    <string>ObjC.import("stdlib"); const status=$.system("exec __REPO__/.venv/bin/python __REPO__/scripts/minitoo_status.py"); const signal=status &amp; 127; $.exit(status === -1 ? 1 : signal === 0 ? (status &gt;&gt; 8) &amp; 255 : 128 + signal);</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HERMES_HOME</key>
+    <string>__HOME__/.hermes</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ExitTimeOut</key>
+  <integer>10</integer>
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>Aqua</string>
+  </array>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.hermes/logs/minitoo-status.launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.hermes/logs/minitoo-status.launchd.log</string>
+</dict>
+</plist>

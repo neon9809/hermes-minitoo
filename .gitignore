@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+minitoo-status.json
+chime.wav

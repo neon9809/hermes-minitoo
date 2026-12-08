@@ -1,0 +1,87 @@
+# Hermes 状态窗口：MiniToo 当 Hermes 的显示屏 + 提示音（macOS）
+
+设计目标：人不在屏幕前（锁屏 / 离开 / 远程桌面）时，一眼一耳知道 Hermes 在干什么。**屏幕只写状态词，不写任务内容**（设计约定：路过的人不该看到任务细节）。
+
+## 状态与呈现
+
+| 状态 | 触发（Hermes 事件） | 屏幕 | 声音（macOS 系统音） |
+| --- | --- | --- | --- | --- |
+| 空闲 | 默认；完成卡 60 s 后回落 | 时钟卡：`18:24` / `周二 · 12月8日` / 角标「空闲」，每分钟重推 | — |
+| 工作中 | `pre_llm_call`（忽略带 `parent_session_id` 的子代理轮次） | 先「正在思考」卡（4 帧圆点转圈，12 KB，约 4 s 上屏）；满 20 s 仍在工作换 8 帧赫尔墨斯动画（`animation.mode`） | — |
+| 需要你 | `on_human_input_request`（clarify / approval / sudo） | 橙卡「需要你」+「等你回答 / 等你审批 / 需要密码」 | **Ping**，10 s 后再响一次 |
+| 未回答 | `on_human_input_resolved` outcome=`timed_out` | 橙卡「未回答 / 问题超时」 | — |
+| 已完成 | `post_llm_call`（或 `on_session_end` completed 兜底） | 绿卡「已完成 / 用时 N」 | **Glass** |
+| 已中断 / 出错 | `on_session_end` interrupted / failed；`agent_loop_stopped` | 红卡「已中断」或「出错 / 可继续对话」 | **Basso** |
+| 长任务 | 工作中每满 10 分钟 | 紫卡「仍在工作 / 已 N 分钟」8 s，然后回动画 | — |
+| 插播 | `minitoo.py say '已发邮件'` | 自定义文字卡（≤ 3 行 × 8 字） | — |
+
+多会话并行时的显示优先级：需要你 > 工作中 > 未回答 > 已完成/出错（停留 60 s）> 时钟。
+免打扰（默认 23:00–08:00）：不响、亮度 0 + 熄屏；早 08:00 亮屏 + 亮度 60 + 重推当前状态。
+
+## 架构
+
+```
+Hermes ──hooks.outbound (POST 127.0.0.1:8765/hermes-events, 后台线程, 不占热路径)──┐
+minitoo.py say / event ──POST /say, /hermes-events─────────────────────────────┤
+                                                                                ▼
+                                        minitoo_status.py（LaunchAgent io.github.neon9809.minitoo-status）
+                                          ├─ BLE 长连接（bleak/CoreBluetooth）→ 0x8B 推 JPEG
+                                          ├─ A2DP（sounddevice 绑定音箱设备）→ 系统提示音
+                                          ├─ 状态机 + 定时器（免打扰 / 时钟 / 长任务 / 重复响铃）
+                                          └─ HTTP 127.0.0.1:8765：/hermes-events /say /state /health
+```
+
+- **用 `hooks.outbound` 而不是 shell hooks**：它就是为「turn 结束 → 推给 dashboard」预留的接口，事件齐全、无授权弹窗、后台线程投递（守护进程挂了也不拖慢对话）。代价：网关只在启动时读该配置，**改完要 `hermes gateway restart`**（会话内重启会被 guard 拦）。
+- **守护进程经 osascript 启动**（照抄 Hermes 网关的 LaunchAgent 写法）：macOS 按责任进程记蓝牙授权，`/usr/bin/osascript` 已有授权，子进程继承，不会再弹窗。
+- **放音时先释放 BLE**（`audio.ble_offline: true`）：固件 2.4.0 在 A2DP 出声且 BLE 中央已连接时，BLE 串口会挂死（心跳停、所有命令无 ACK），只能断电恢复。守护进程的顺序是：先把本次事件的卡片推上屏 → 等上传完 → 断 BLE → 放音 → 重连（实测 2–9 s）→ 面板保留那帧，不重推。所以「需要你」/「已完成」的提示音比卡片晚 3–4 s。
+- macOS 下收不到设备心跳：CoreBluetooth 静听 20 s 零帧，只有发命令才有回应（`references/macos.md`）。守护进程的链路存活检查改成每 10 s 发一次 GET 音量（`09`）等 ACK，连续无 ACK 才重连。
+
+## 安装（macOS）
+
+```bash
+git clone https://github.com/neon9809/hermes-minitoo ~/.hermes/skills/smart-home/divoom-minitoo   # 路径随意，装进 skills/ 可让 Hermes 当 skill 用
+cd ~/.hermes/skills/smart-home/divoom-minitoo && ./install.sh
+```
+
+`install.sh` 做的事（每步都可手动做，脚本里有注释）：
+
+```bash
+S=./scripts
+uv venv --python /opt/homebrew/bin/python3.11 .venv            # 或任一 ≥3.10；没有 uv 就 python3 -m venv
+uv pip install --python .venv/bin/python bleak pillow numpy sounddevice
+brew install blueutil switchaudio-osx
+$S/pair_macos.sh                                   # 首次：配对 + A2DP + 恢复默认输出 + 钉音量 3/15（会触发系统蓝牙授权弹窗，点允许）
+.venv/bin/python $S/minitoo.py discover            # 打印 CoreBluetooth UUID → 写进 ~/.hermes/minitoo-status.json（install.sh 自动填）
+.venv/bin/python $S/minitoo_status.py              # 前台试跑；另开终端 minitoo.py event pre_llm_call
+# ↓ 这两条在 Hermes 会话里会被 guard 拦（launchctl bootstrap / gateway 自重启），要在自己的终端跑——install.sh 就是从终端跑的：
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.neon9809.minitoo-status.plist
+hermes config set hooks.outbound '[{"name":"minitoo-status","url":"http://127.0.0.1:8765/hermes-events","events":["pre_llm_call","post_llm_call","on_human_input_request","on_human_input_resolved","on_session_end","agent_loop_stopped"],"timeout":3}]'
+hermes gateway restart                             # 网关只在启动时读 hooks.outbound
+.venv/bin/python $S/minitoo.py status              # 验证：BLE connected · shown=idle:HH:MM
+```
+
+升级：`git pull && launchctl kickstart -k gui/$(id -u)/io.github.neon9809.minitoo-status`。
+卸载：`launchctl bootout gui/$(id -u)/io.github.neon9809.minitoo-status`，删 plist，`hermes config set hooks.outbound '[]'`。
+
+配置文件 `~/.hermes/minitoo-status.json`（模板 `minitoo-status.example.json`，缺省值在 `minitoo_status.py::DEFAULT_CONFIG`）：音量 `volume.device`（0–15）、免打扰时段 `quiet_hours`、亮度、铃声、各停留时长、工作中画法 `animation.mode`。
+日志 `~/.hermes/logs/minitoo-status.log`（launchd 早期输出在同目录 `*.launchd.log`）。
+
+## macOS 专有坑（全部真机踩出）
+
+1. **蓝牙授权弹窗署名是 osascript**：Hermes 网关树里的所有进程（含本守护进程）都归它；系统设置 → 隐私与安全性 → 蓝牙 里给 osascript 打开即可。授权前 bleak 会无限等待（不像 Linux 直接报错）。
+2. **CoreBluetooth 不给 MAC**：`discover` 打印的是 UUID，`--mac` 要传它；`blueutil` 用真实 MAC 或设备名（`blueutil --inquiry 10` 可查）。
+3. **配对后第一次 connect 只起 ACL/AVRCP**：`system_profiler` 的 Services 里没有 A2DP，bluetoothd 日志 `No audio device was found for a2dpHandle 0`；`blueutil --disconnect` 再 `--connect` 一次即出 A2DP。之后的重连不需要。
+4. **macOS 会把新配对的音箱设为默认输出**：`pair_macos.sh` 记住原默认并在配对后切回；守护进程始终按设备名绑定流，不碰默认输出。
+5. **音量的真正来源是 CoreAudio 的每设备音量**：A2DP 流一打开，macOS 就把那个记忆音量经 AVRCP 绝对音量写到音箱，覆盖协议 `BD 34`。`ca_volume.py Divoom 0.2`（= 3/15）才是能钉住的操作，守护进程每次放音前都会重设。
+6. **A2DP 出声 + BLE 已连接 ⇒ 音箱 BLE 串口挂死**（见上）。
+7. 远程桌面（屏幕共享/VNC）不影响：只传画面、不碰蓝牙；音频流绑定到音箱设备而非默认输出。真正的断链原因是音箱电池模式自动关机或 Mac 睡眠——放音前 `ensure_device()` 会按需重连 A2DP。
+8. `timeout` 命令在 macOS 上不存在（没有 coreutils），脚本里别用。
+9. 固件在收 0x8B 图期间会在当前画面上叠一个自带的沙漏转圈，图案改不了；所以工作状态先推小卡（沙漏只闪 4 s），大动画放到「正在思考」之后再推。
+
+## 验证清单（真机全部通过）
+
+- `python3 $S/minitoo.py status` → `BLE connected · shown=idle:HH:MM`；音箱显示时钟。
+- `event pre_llm_call` → 4 s 内「正在思考」卡，20 s 后赫尔墨斯动画；`event on_human_input_request --extra '{"kind":"clarify"}'` → 「需要你」上屏，3 s 后 Ping，10 s 后再响一次；`event on_human_input_resolved --extra '{"outcome":"answered"}'` → 「正在思考」回来；`event post_llm_call` → 「已完成」上屏，3 s 后 Glass。
+- 日志里每次放音都是 `shown <卡>` → `BLE link released for audio` → `played … on device Divoom MiniToo-Audio` → `BLE connected`，之后无重复推送。
+- 免打扰：日志 `quiet hours start → brightness 0` 后事件不响不推；到点 `quiet hours end → brightness 60` 并重推当前状态。
+- BLE 存活：无操作时每 10 s 一次 `09` 探测，无 ACK 则 `BLE link down` 重连。

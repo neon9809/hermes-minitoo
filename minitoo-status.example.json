@@ -1,0 +1,18 @@
+{
+  "speaker": {
+    "ble_uuid": "",
+    "mac": "",
+    "audio_name": "Divoom MiniToo-Audio"
+  },
+  "listen": {"host": "127.0.0.1", "port": 8765, "path": "/hermes-events"},
+  "volume": {"device": 3, "software_gain": 1.0},
+  "brightness": {"day": 60, "night": 0},
+  "quiet_hours": {"start": "23:00", "end": "08:00"},
+  "done_linger_s": 60,
+  "attention_repeat_s": [10],
+  "long_task_minutes": 10,
+  "long_card_s": 8,
+  "sounds": {"done": "Glass", "attention": "Ping", "error": "Basso"},
+  "audio": {"ble_offline": true},
+  "animation": {"mode": "thinking_then_hermes", "hermes_after_s": 20, "speed_ms": 150, "jpeg_quality": 85, "thinking_quality": 70}
+}
