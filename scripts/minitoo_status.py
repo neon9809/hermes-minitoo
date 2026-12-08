@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 import argparse
 import asyncio
@@ -195,7 +195,9 @@ class Speaker:
             except Exception as e:  # noqa: BLE001
                 log.warning("BLE link down: %s", e)
                 if "ACKed" in str(e):
-                    self._noack_streak += 1
+                    self._noack_streak += 1      # connected but silent: the firmware-hang signature
+                else:
+                    self._noack_streak = 0       # device absent / connect failed: not a hang
             finally:
                 self.d = None
                 self.connected.clear()
