@@ -1,7 +1,7 @@
 ---
 name: divoom-minitoo
 description: Use when Divoom MiniToo 点音 speaker comes up; status display.
-version: 0.1.1
+version: 0.1.2
 author: neon9809
 license: MIT
 platforms: [linux, macos, windows]
