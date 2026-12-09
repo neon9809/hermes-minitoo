@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 import argparse
 import asyncio
@@ -846,8 +846,19 @@ async def amain(cfg: dict) -> None:
             host, port = self.server_address[:2]
             self.server_name, self.server_port = str(host), port
 
-    httpd = LocalHTTPServer((cfg["listen"]["host"], int(cfg["listen"]["port"])),
-                            make_handler(status, loop, cfg["listen"]["path"]))
+    httpd = None
+    deadline = time.time() + 25
+    while httpd is None:
+        try:
+            httpd = LocalHTTPServer((cfg["listen"]["host"], int(cfg["listen"]["port"])),
+                                    make_handler(status, loop, cfg["listen"]["path"]))
+        except OSError as e:
+            # `launchctl kickstart -k` starts this process before the old one has finished its
+            # graceful shutdown (it waits for an upload); the port frees a moment later.
+            if time.time() > deadline:
+                raise
+            log.info("listen port busy (%s) — retrying", e)
+            await asyncio.sleep(1)
     httpd.daemon_threads = True
     # plain daemon thread: an executor thread would keep asyncio.run() waiting on shutdown
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -879,12 +890,13 @@ async def amain(cfg: dict) -> None:
     done, _pending = await asyncio.wait([*tasks, asyncio.create_task(stop.wait())],
                                         return_when=asyncio.FIRST_COMPLETED)
     stop.set()
-    # a killed process mid-upload can wedge the speaker's BLE UART: let uploads finish first
+    # free the port first (a kickstart replacement binds it while we finish), then let the
+    # current upload complete — a process killed mid-upload can wedge the speaker's BLE UART
+    httpd.shutdown()
     try:
         await asyncio.wait_for(speaker.wait_idle(), timeout=15)
     except asyncio.TimeoutError:
         log.warning("upload did not finish in 15 s — stopping anyway")
-    httpd.shutdown()
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
