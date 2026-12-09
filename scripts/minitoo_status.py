@@ -19,10 +19,11 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -700,7 +701,9 @@ class Status:
                 self._rot_next = now + rot
             idx = min(self._rot_idx, len(slots) - 1)
             key, frames, speed = slots[idx]
-            return f"card:{key}", frames, speed
+            # key from the pixels themselves: identical cards never re-push, and a changed queue
+            # bar (a task finished / joined) gets pushed even when the state word is the same
+            return f"card:{hashlib.md5(frames[0]).hexdigest()[:12]}", frames, speed
         self._rot_sig = ()
         linger = float(self.cfg["done_linger_s"])
         recent = [s for s in self.sessions.values()
