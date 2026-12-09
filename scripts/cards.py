@@ -9,7 +9,6 @@ Hiragino Sans GB (W6 for headings, W3 for body), which ships with macOS.
 from __future__ import annotations
 
 import io
-import math
 import os
 import sys
 from datetime import datetime
@@ -87,6 +86,26 @@ def _fmt_duration(sec: float) -> str:
 
 
 WEEKDAYS = "一二三四五六日"
+QUEUE_COLORS = {"working": (96, 165, 250), "attention": (251, 146, 60),
+                "attention_timeout": (148, 163, 184), "done": (74, 222, 128), "error": (248, 113, 113)}
+
+
+def _queue_bar(d: ImageDraw.ImageDraw, tasks: list[str], mine) -> None:
+    """Bottom strip: one dot per active task (bright = this card stands for it) + total count."""
+    y0 = H - 24
+    d.rectangle([0, y0, W, H], fill=(9, 11, 17))
+    d.line([0, y0, W, y0], fill=(32, 38, 52))
+    mine = set(mine or ())
+    x = 14
+    for i, st in enumerate(tasks[:7]):
+        base = QUEUE_COLORS.get(st, (148, 163, 184))
+        col = base if i in mine else tuple(int(c * 0.32) for c in base)
+        r = 4 if i in mine else 3
+        d.ellipse([x - r, y0 + 12 - r, x + r, y0 + 12 + r], fill=col)
+        x += 13
+    n = len(tasks)
+    label = f"{n} 任务" if n != 1 else "1 任务"
+    d.text((W - 8, y0 + 12), label, font=_font(12), fill=MUTED, anchor="rm")
 
 
 def clock_card(now: datetime, label: str = "空闲") -> Image.Image:
@@ -97,8 +116,9 @@ def clock_card(now: datetime, label: str = "空闲") -> Image.Image:
     return im
 
 
-def status_card(kind: str, sub: str = "") -> Image.Image:
-    """kind: done | attention | error_interrupted | error_failed | attention_timeout"""
+def status_card(kind: str, sub: str = "", tasks: list[str] | None = None, mine=()) -> Image.Image:
+    """kind: done | attention | error_interrupted | error_failed | attention_timeout
+    tasks/mine: the active-task queue for the bottom bar (None = no bar)."""
     titles = {
         "done": "已完成", "attention": "需要你", "error_interrupted": "已中断",
         "error_failed": "出错", "attention_timeout": "未回答",
@@ -106,19 +126,24 @@ def status_card(kind: str, sub: str = "") -> Image.Image:
     theme = {"done": "done", "attention": "attention", "attention_timeout": "attention",
              "error_interrupted": "error", "error_failed": "error"}[kind]
     im, d, bg, accent = _canvas(theme)
-    _text(d, (W // 2, 50), titles.get(kind, kind), 38, accent, heavy=True)
+    _text(d, (W // 2, 48), titles.get(kind, kind), 38, accent, heavy=True)
     if sub:
-        _text(d, (W // 2, 90), sub, 15, MUTED)
-    # accent bar at the bottom edge so the state colour is readable from across the room
-    d.rectangle([0, H - 4, W, H], fill=accent)
+        _text(d, (W // 2, 86), sub, 15, MUTED)
+    if tasks is not None:
+        _queue_bar(d, tasks, mine)
+    else:
+        d.rectangle([0, H - 4, W, H], fill=accent)   # accent bar at the bottom edge
     return im
 
 
-def long_task_card(minutes: int) -> Image.Image:
+def long_task_card(minutes: int, tasks: list[str] | None = None, mine=()) -> Image.Image:
     im, d, bg, accent = _canvas("long")
     _text(d, (W // 2, 44), "仍在工作", 32, accent, heavy=True)
     _text(d, (W // 2, 84), f"已 {minutes} 分钟", 16, MUTED)
-    d.rectangle([0, H - 4, W, H], fill=accent)
+    if tasks is not None:
+        _queue_bar(d, tasks, mine)
+    else:
+        d.rectangle([0, H - 4, W, H], fill=accent)
     return im
 
 
@@ -170,23 +195,15 @@ def working_frames(paths: list[str], label: str = "工作中") -> list[Image.Ima
     return out
 
 
-def thinking_frames(text: str = "正在思考", n: int = 4) -> list[Image.Image]:
-    """Small, fast-to-upload 'thinking' loop: title + a dot that orbits a ring (one dot per frame).
-    Pushed first on every turn so the panel says 正在思考 within ~2 s; the firmware's own
-    hourglass spinner (drawn while it receives a frame) then sits on top of this card."""
-    out = []
-    ring_r, cx, cy = 18, W // 2, 92
-    for i in range(n):
-        im, d, bg, accent = _canvas("idle")
-        _text(d, (W // 2, 42), text, 30, accent, heavy=True)
-        for k in range(8):
-            ang = 2 * math.pi * k / 8
-            x, y = cx + ring_r * math.cos(ang), cy + ring_r * math.sin(ang)
-            on = (k == i)
-            r = 4 if on else 2
-            d.ellipse([x - r, y - r, x + r, y + r], fill=accent if on else (45, 58, 80))
-        out.append(im)
-    return out
+def thinking_card(text: str = "正在思考", tasks: list[str] | None = None, mine=()) -> Image.Image:
+    """Single-frame status card: the state word, centred, plus the queue bar. One JPEG (~2.5 KB,
+    ~1 s upload) instead of an animation — the firmware draws its own hourglass while it receives
+    a frame, so shorter uploads mean less visual noise."""
+    im, d, bg, accent = _canvas("idle")
+    _text(d, (W // 2, 52), text, 34, accent, heavy=True)
+    if tasks is not None:
+        _queue_bar(d, tasks, mine)
+    return im
 
 
 def preview(out_dir: str) -> None:
@@ -202,13 +219,11 @@ def preview(out_dir: str) -> None:
         "long": long_task_card(20),
         "message": message_card("已发邮件"),
     }
-    for name, im in cards.items():
+    for name, im in list(cards.items()) + [("think", thinking_card()), ("work", thinking_card("正在工作"))]:
         im.save(os.path.join(out_dir, f"{name}.png"))
     frames = working_frames([str(here / "assets" / "hermes" / f"f{i}.png") for i in range(8)])
     for i, im in enumerate(frames):
         im.save(os.path.join(out_dir, f"work{i}.png"))
-    for i, im in enumerate(thinking_frames()):
-        im.save(os.path.join(out_dir, f"think{i}.png"))
     print(f"wrote {len(cards) + len(frames) + 4} previews to {out_dir}")
 
 

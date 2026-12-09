@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 import argparse
 import asyncio
@@ -27,6 +27,7 @@ import json
 import logging
 import logging.handlers
 import os
+import signal
 import socketserver
 import subprocess
 import sys
@@ -70,10 +71,11 @@ DEFAULT_CONFIG = {
     "long_card_s": 8,
     "sounds": {"done": "Glass", "attention": "Ping", "error": "Basso"},
     "audio": {"ble_offline": True},          # release BLE while A2DP streams (firmware quirk)
-    "animation": {"speed_ms": 150, "jpeg_quality": 85,
-                  # working state: "thinking_then_hermes" = 正在思考 card first, Hermes pixel
-                  # animation after hermes_after_s; "thinking" = card only; "hermes" = animation only
-                  "mode": "thinking_then_hermes", "hermes_after_s": 20, "thinking_quality": 70},
+    "flash_s": 10,                           # how long a 已完成/出错 card may interrupt another session's screen
+    "rotation_s": 5,                         # when several states are active, cycle them at this interval
+    "chime_coalesce_s": 2.0,                 # sessions finishing within this window share one chime
+    "session_idle_prune_h": 6.0,             # a working session with no events for this long is dropped
+    "animation": {"working_after_s": 60, "speed_ms": 300, "thinking_quality": 70},
     "clock_refresh_s": 60,
 }
 
@@ -271,9 +273,10 @@ class Speaker:
         await self._cmd(0xBD, b"\x2f" + (b"\x01" if on else b"\x00"))
 
     async def show(self, key: str, frames: list[bytes], speed_ms: int = 150, force: bool = False) -> bool:
-        """Push a card/animation; a newer request supersedes an in-flight upload, but an
-        identical in-flight/finished push is left alone (the ticker would otherwise cancel
-        an upload that takes longer than one tick)."""
+        """Push a card/animation. Two rules protect the firmware:
+        * never abort a started upload (an interrupted 0x8B transfer can wedge the BLE UART) —
+          a superseded request is simply skipped before its first chunk;
+        * an identical in-flight/finished card is not re-pushed (the ticker runs faster than a push)."""
         if self.d is None or self._suspend > 0:
             return False
         if not force and key in (self.shown_key, self.pushing_key):
@@ -283,7 +286,7 @@ class Speaker:
         self.want_key = key
         async with self.lock:
             if self.d is None or seq != self._seq:
-                return False  # superseded while waiting for the link
+                return False  # superseded while waiting for the link — skip, never start late
             if not force and self.shown_key == key:
                 return True
             d = self.d
@@ -296,8 +299,6 @@ class Speaker:
                     raise ConnectionError("animation announce not ACKed")
                 n = 0
                 for idx, off in enumerate(range(0, len(blob), 256)):
-                    if seq != self._seq:
-                        raise PushCancelled()
                     part = blob[off:off + 256]
                     ok = await d.send_fast(0x8B, b"\x01" + len(blob).to_bytes(4, "little")
                                            + idx.to_bytes(2, "little") + part, timeout=2.0)
@@ -453,10 +454,13 @@ class Status:
         self.long_minutes = 0
         self.quiet: bool | None = None   # None = brightness/screen not applied yet
         self._tick_task: asyncio.Task | None = None
-        self.work_frames: list[bytes] = []
-        self.think_frames: list[bytes] = []
+        self.flash: tuple[str, list[bytes], float] | None = None   # (key, frames, until)
+        self._rot_sig: tuple[str, ...] = ()
+        self._rot_idx = 0
+        self._rot_next = 0.0
+        self._loop_cache: dict[tuple, list[bytes]] = {}
+        self._last_chime = 0.0
         self.think_ms = 300
-        self.work_ms = int(cfg["animation"]["speed_ms"])
 
     def request_tick(self, force: bool = False) -> None:
         """Schedule one tick; collapses bursts of events into a single refresh."""
@@ -465,15 +469,24 @@ class Status:
         self._tick_task = asyncio.get_running_loop().create_task(self.tick(force))
 
     def prepare(self) -> None:
-        paths = [str(ASSETS / f"f{i}.png") for i in range(8)]
-        q = int(self.cfg["animation"]["jpeg_quality"])
-        frames = cards.working_frames(paths)
-        self.work_frames = [cards.to_jpeg(im, q) for im in frames]
-        log.info("working animation: %d frames, %d B", len(self.work_frames), sum(map(len, self.work_frames)))
-        tq = int(self.cfg["animation"].get("thinking_quality", 70))
-        self.think_frames = [cards.to_jpeg(im, tq) for im in cards.thinking_frames()]
-        self.think_ms = 300
-        log.info("thinking loop: %d frames, %d B", len(self.think_frames), sum(map(len, self.think_frames)))
+        # warm the two most common cards (one task, thinking / working) so the first turn is fast
+        self._busy_card("正在思考", ["working"], [0])
+        self._busy_card("正在工作", ["working"], [0])
+        log.info("busy cards: 正在思考 %d B, 正在工作 %d B",
+                 len(self._loop_cache[("正在思考", ("working",), (0,))][0]),
+                 len(self._loop_cache[("正在工作", ("working",), (0,))][0]))
+
+    def _busy_card(self, text: str, states: list[str], mine) -> list[bytes]:
+        """Single-frame 正在思考/正在工作 card with the queue bar, cached per (text, queue, highlight)."""
+        key = (text, tuple(states), tuple(mine))
+        fr = self._loop_cache.get(key)
+        if fr is None:
+            q = int(self.cfg["animation"].get("thinking_quality", 70))
+            fr = [cards.to_jpeg(cards.thinking_card(text, states, mine), q)]
+            if len(self._loop_cache) > 32:
+                self._loop_cache.clear()
+            self._loop_cache[key] = fr
+        return fr
 
     # -- helpers -------------------------------------------------------------
     def in_quiet(self, now: datetime) -> bool:
@@ -486,9 +499,15 @@ class Status:
 
     def chime(self, name: str) -> None:
         """Play a system sound: release the BLE link first (the speaker's BLE UART hangs
-        while A2DP streams), play, then let the link reconnect and re-push the view."""
+        while A2DP streams), play, then let the link reconnect and re-push the view.
+        Several sessions finishing within `chime_coalesce_s` share a single chime."""
         if self.quiet:
             return
+        now = time.time()
+        if now - self._last_chime < float(self.cfg.get("chime_coalesce_s", 2.0)):
+            log.info("chime %s coalesced (another sounded %.1fs ago)", name, now - self._last_chime)
+            return
+        self._last_chime = now
         asyncio.get_running_loop().create_task(self._chime(name))
 
     async def _chime(self, name: str) -> None:
@@ -589,14 +608,68 @@ class Status:
         s.state, s.since = state, now
         if s.started:
             s.duration = now - s.started
-        if was != state and state == "done":
-            self.request_tick(force=True)
-            self.chime("done")
-        elif was != state and state.startswith("error"):
-            self.request_tick(force=True)
-            self.chime("error")
+        if was == state:
+            return
+        if state == "done":
+            chime = "done"
+        elif state.startswith("error"):
+            chime = "error"
+        else:
+            return
+        # Another session still busy? Then the screen is showing 正在思考/需要你 and this
+        # terminal card would never be seen — flash it for flash_s, then fall back.
+        busy_elsewhere = any(o.sid != s.sid and o.state in ("working", "attention") for o in self.sessions.values())
+        if busy_elsewhere:
+            states = [t.state for t in self._tasks(now)]
+            if state == "done":
+                sub = f"用时 {cards._fmt_duration(s.duration)}" if s.duration else ""
+                frame = [cards.to_jpeg(cards.status_card("done", sub, states, ()))]
+            else:
+                frame = [cards.to_jpeg(cards.status_card(state, "可继续对话", states, ()))]
+            self.flash = (f"flash:{state}:{int(now)}", frame, now + float(self.cfg.get("flash_s", 10)))
+        else:
+            self.flash = None
+        self.request_tick(force=True)
+        self.chime(chime)
 
     # -- view selection ---------------------------------------------------------
+    def _tasks(self, now: float) -> list[Session]:
+        """Active tasks in display order: 需要你 (longest waiting) → 工作中 (newest) → 未回答."""
+        order = {"attention": 0, "working": 1, "attention_timeout": 2}
+        ts = [s for s in self.sessions.values() if s.state in order]
+        ts.sort(key=lambda s: (order[s.state], -s.since if s.state == "working" else s.since))
+        return ts
+
+    def _slots(self, now: float) -> list[tuple[str, list[bytes], int]]:
+        """One card per distinct state (the queue bar still shows every task), in display order."""
+        tasks = self._tasks(now)
+        states = [s.state for s in tasks]
+        wait_after = float(self.cfg["animation"].get("working_after_s", 60))
+        groups: dict[tuple[str, str], list[int]] = {}
+        for i, s in enumerate(tasks):
+            if s.state == "attention":
+                sub = {"clarify": "等你回答", "approval": "等你审批", "sudo": "需要密码"}.get(s.kind, "等你确认")
+            elif s.state == "attention_timeout":
+                sub = "问题超时"
+            else:
+                sub = ""
+            groups.setdefault((s.state, sub), []).append(i)
+        slots: list[tuple[str, list[bytes], int]] = []
+        for (state, sub), mine in groups.items():
+            if state == "attention":
+                slots.append((f"attn:{sub}", [cards.to_jpeg(cards.status_card("attention", sub, states, mine))], 150))
+            elif state == "attention_timeout":
+                slots.append(("timeout", [cards.to_jpeg(cards.status_card("attention_timeout", sub, states, mine))], 150))
+            else:
+                longest = max(now - tasks[j].since for j in mine)
+                if self.long_until > now and self.long_minutes:
+                    slots.append(("long", [cards.to_jpeg(cards.long_task_card(self.long_minutes, states, mine))], 150))
+                elif longest < wait_after:
+                    slots.append(("busy:think", self._busy_card("正在思考", states, mine), 150))
+                else:
+                    slots.append(("busy:work", self._busy_card("正在工作", states, mine), 150))
+        return slots
+
     def view(self, now: float) -> tuple[str, list[bytes], int] | None:
         dt = datetime.now()
         if self.message and now < self.message[2]:
@@ -605,38 +678,37 @@ class Status:
             return f"msg:{mid}", [cards.to_jpeg(im)], 150
         if self.message and now >= self.message[2]:
             self.message = None
-        active = [s for s in self.sessions.values() if s.state in ("attention", "attention_timeout", "working")]
-        for s in sorted(active, key=lambda s: s.since):
-            if s.state == "attention":
-                sub = {"clarify": "等你回答", "approval": "等你审批", "sudo": "需要密码"}.get(s.kind, "等你确认")
-                return f"attn:{s.sid}", [cards.to_jpeg(cards.status_card("attention", sub))], 150
-        for s in sorted(active, key=lambda s: s.since, reverse=True):
-            if s.state == "working":
-                if self.long_until > now and self.long_minutes:
-                    return (f"long:{self.long_minutes}",
-                            [cards.to_jpeg(cards.long_task_card(self.long_minutes))], 150)
-                mode = self.cfg["animation"].get("mode", "thinking_then_hermes")
-                thinking_for = now - s.since
-                if mode == "thinking" or (mode == "thinking_then_hermes"
-                                          and thinking_for < float(self.cfg["animation"].get("hermes_after_s", 20))):
-                    return f"think:{s.sid}", self.think_frames, self.think_ms
-                return f"work:{s.sid}", self.work_frames, self.work_ms
-        for s in sorted(active, key=lambda s: s.since):
-            if s.state == "attention_timeout":
-                return f"timeout:{s.sid}:{int(s.since)}", [cards.to_jpeg(cards.status_card("attention_timeout", "问题超时"))], 150
-        # transient results (done / error) linger for a while, then the clock returns
+        slots = self._slots(now)
+        attention = any(s.state == "attention" for s in self.sessions.values())
+        # A session that just finished flashes its card even while others keep working — but a
+        # pending 需要你 always wins, it is the only state that needs a human.
+        if not attention and self.flash:
+            key, frames, until = self.flash
+            if now < until:
+                return key, frames, 150
+            self.flash = None
+        if slots:
+            sig = tuple(k for k, _, _ in slots)
+            rot = float(self.cfg.get("rotation_s", 5))
+            if sig != self._rot_sig:
+                self._rot_sig, self._rot_idx, self._rot_next = sig, 0, now + rot
+            elif len(slots) > 1 and now >= self._rot_next:
+                self._rot_idx = (self._rot_idx + 1) % len(slots)
+                self._rot_next = now + rot
+            idx = min(self._rot_idx, len(slots) - 1)
+            key, frames, speed = slots[idx]
+            return f"card:{key}", frames, speed
+        self._rot_sig = ()
         linger = float(self.cfg["done_linger_s"])
         recent = [s for s in self.sessions.values()
                   if s.state in ("done", "error_interrupted", "error_failed") and now - s.since < linger]
         if recent:
             s = max(recent, key=lambda s: s.since)
+            states = [s.state]
             if s.state == "done":
                 sub = f"用时 {cards._fmt_duration(s.duration)}" if s.duration else ""
-                return f"done:{s.sid}:{int(s.since)}", [cards.to_jpeg(cards.status_card("done", sub))], 150
-            sub = "可继续对话"
-            return f"err:{s.sid}:{int(s.since)}", [cards.to_jpeg(cards.status_card(s.state, sub))], 150
-        if self.long_until > now and self.long_minutes:
-            return f"long:{self.long_minutes}", [cards.to_jpeg(cards.long_task_card(self.long_minutes))], 150
+                return f"done:{s.sid}:{int(s.since)}", [cards.to_jpeg(cards.status_card("done", sub, states, ()))], 150
+            return f"err:{s.sid}:{int(s.since)}", [cards.to_jpeg(cards.status_card(s.state, "可继续对话", states, ()))], 150
         return f"idle:{dt.strftime('%H:%M')}", [cards.to_jpeg(cards.clock_card(dt))], 150
 
     # -- periodic tick ---------------------------------------------------------------
@@ -659,6 +731,16 @@ class Status:
                     if s.chimes == i and now - s.since >= off and i > 0:
                         s.chimes = i + 1
                         self.chime("attention")
+        # prune: a session stuck in 工作中 for hours lost its end event (closed app, killed worker);
+        # finished sessions only need to survive the linger window
+        keep = float(self.cfg.get("session_idle_prune_h", 6.0)) * 3600
+        linger = float(self.cfg["done_linger_s"])
+        for sid, s in list(self.sessions.items()):
+            if s.state == "working" and now - s.since > keep:
+                log.info("prune stale session %s (no events for %.1f h)", sid[-8:], (now - s.since) / 3600)
+                s.state = "idle"
+            elif s.state in ("done", "error_interrupted", "error_failed", "attention_timeout") and now - s.since > max(600.0, linger * 10):
+                del self.sessions[sid]
         # long-task cards
         longm = float(self.cfg["long_task_minutes"]) * 60
         working = [s for s in self.sessions.values() if s.state == "working" and s.started]
@@ -741,6 +823,14 @@ async def amain(cfg: dict) -> None:
     await loop_run_in_thread(status.prepare)
 
     loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+
+    def _on_signal() -> None:
+        log.info("signal received — finishing the current upload, then stopping")
+        stop.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, _on_signal)
 
     class LocalHTTPServer(ThreadingHTTPServer):
         def server_bind(self) -> None:
@@ -779,7 +869,14 @@ async def amain(cfg: dict) -> None:
                 await asyncio.sleep(1)
 
     tasks = [asyncio.create_task(speaker.run()), asyncio.create_task(ticker()), asyncio.create_task(renderer())]
-    await asyncio.gather(*tasks)
+    done, _pending = await asyncio.wait([*tasks, asyncio.create_task(stop.wait())],
+                                        return_when=asyncio.FIRST_COMPLETED)
+    stop.set()
+    # a killed process mid-upload can wedge the speaker's BLE UART: let uploads finish first
+    await speaker.wait_idle()
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def loop_run_in_thread(fn, *a):

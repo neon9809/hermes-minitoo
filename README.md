@@ -8,7 +8,7 @@
 
 ## 功能特性
 
-- **状态窗口**（macOS 守护进程）：空闲时钟 → 「正在思考」→ 赫尔墨斯像素动画 → 「需要你」/「已完成」/「已中断」「出错」，每满 10 分钟提醒「仍在工作」；屏幕只写状态词，不写任务内容
+- **状态窗口**（macOS 守护进程）：大字号状态词（「正在思考」「正在工作」「需要你」「已完成」「已中断/出错」）+ 底部任务队列条（每个活跃任务一个圆点、总数一眼可读）；多个任务状态不同时每 5 s 轮播，某任务先结束会闪一张结果卡再回到轮播；屏幕不写任务内容
 - **提示音**：复用 macOS 系统声音（Glass / Ping / Basso）经 A2DP 只打到音箱，**不改 Mac 的默认输出设备**；音量钉在 3/15，23:00–08:00 免打扰（不响 + 熄屏）
 - **接入 Hermes**：走 `hooks.outbound`（为「turn 结束 → 推给外部看板」预留的接口），后台线程投递、不占对话热路径、无授权弹窗；子代理轮次自动忽略
 - **协议库**：`discover / info / listen / brightness / screen / notify / json / raw / animate`，亮度精确控制、24 种图标通知、160×128 自定义动画，Linux（BlueZ）与 macOS（CoreBluetooth）通用
@@ -19,7 +19,7 @@
 | 状态 | 屏幕 | 声音 |
 | --- | --- | --- |
 | 空闲 | 时钟 `18:24 / 周二 · 12月8日`，每分钟刷新 | — |
-| 工作中 | 先「正在思考」圆点转圈，20 s 后换赫尔墨斯动画 | — |
+| 工作中 | 「正在思考」，满 60 s 转「正在工作」；底部条显示 `N 任务` 与各任务状态 | — |
 | 需要你（clarify / 审批 / sudo） | 橙卡「需要你 · 等你回答 / 等你审批 / 需要密码」 | Ping，10 s 后再响一次 |
 | 已完成 | 绿卡「已完成 · 用时 N」，60 s 后回时钟 | Glass |
 | 已中断 / 出错 | 红卡「已中断」/「出错」 | Basso |
@@ -45,7 +45,7 @@ scripts/minitoo.py say "已发邮件"           # 手动插播一张状态卡
 launchctl kickstart -k gui/$(id -u)/io.github.neon9809.minitoo-status   # 改完配置重启
 ```
 
-配置在 `~/.hermes/minitoo-status.json`（模板 [`minitoo-status.example.json`](minitoo-status.example.json)）：音量、免打扰时段、亮度、三种铃声、各卡片停留时长、工作中画法 `animation.mode`（`thinking` / `thinking_then_hermes` / `hermes`）。
+配置在 `~/.hermes/minitoo-status.json`（模板 [`minitoo-status.example.json`](minitoo-status.example.json)）：音量、免打扰时段、亮度、三种铃声、各卡片停留时长、多任务轮播间隔 `rotation_s`、结果卡闪现时长 `flash_s`。
 
 ### 当作 Hermes skill 用
 
@@ -76,8 +76,8 @@ asyncio.run(main())
 ## 已知限制
 
 - 状态守护进程目前只支持 macOS（blueutil / CoreAudio / 系统声音）；协议库与 Linux A2DP 脚本跨平台
-- 固件在收图期间会叠一个自带的沙漏转圈，图案改不了——所以工作状态先推 4 KB 小卡，大动画放到 20 s 后
-- 固件 2.4.0 在 A2DP 出声且 BLE 已连接时 BLE 串口会挂死（只能断电重启），守护进程放音前会先释放 BLE、放完重连，因此提示音比卡片晚 3–4 s
+- 固件在收图期间会叠一个自带的沙漏转圈，图案改不了——状态卡都是单帧（约 4 KB、1 s 上屏），沙漏只闪一下
+- 固件 2.4.0 在 A2DP 出声且 BLE 已连接时 BLE 串口会挂死（只能断电重启），守护进程放音前会先释放 BLE、放完等 15 s 重连，因此提示音比卡片晚 3–4 s；**别 `kill -9` 守护进程**（上传到一半被打断也会挂死），重启用 `launchctl kickstart -k`
 - 一台音箱同时只接一个控制端：手机 App 连着时脚本连不上，反之亦然
 - 系统默认输出保持你的 Mac 扬声器；音箱只给 Hermes 用（`pair_macos.sh` 会把配对时被抢走的默认输出切回来）
 

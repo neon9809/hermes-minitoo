@@ -4,19 +4,26 @@
 
 ## 状态与呈现
 
+屏幕分两层：**大字号状态词**（只写状态，不写任务内容）+ **底部任务队列条**（每个活跃任务一个圆点：蓝=工作中、橙=需要你、灰=未回答；亮=当前这张卡代表的任务；右侧 `N 任务`）。
+
 | 状态 | 触发（Hermes 事件） | 屏幕 | 声音（macOS 系统音） |
-| --- | --- | --- | --- | --- |
-| 空闲 | 默认；完成卡 60 s 后回落 | 时钟卡：`18:24` / `周二 · 12月8日` / 角标「空闲」，每分钟重推 | — |
-| 工作中 | `pre_llm_call`（忽略带 `parent_session_id` 的子代理轮次） | 先「正在思考」卡（4 帧圆点转圈，12 KB，约 4 s 上屏）；满 20 s 仍在工作换 8 帧赫尔墨斯动画（`animation.mode`） | — |
+| --- | --- | --- | --- |
+| 空闲 | 默认；完成卡 60 s 后回落 | 时钟卡：`18:24` / `周二 · 12月8日`，每分钟重推 | — |
+| 工作中 | `pre_llm_call`（忽略带 `parent_session_id` 的子代理轮次） | 单帧「正在思考」，满 60 s 转「正在工作」；底部队列条 | — |
 | 需要你 | `on_human_input_request`（clarify / approval / sudo） | 橙卡「需要你」+「等你回答 / 等你审批 / 需要密码」 | **Ping**，10 s 后再响一次 |
 | 未回答 | `on_human_input_resolved` outcome=`timed_out` | 橙卡「未回答 / 问题超时」 | — |
 | 已完成 | `post_llm_call`（或 `on_session_end` completed 兜底） | 绿卡「已完成 / 用时 N」 | **Glass** |
 | 已中断 / 出错 | `on_session_end` interrupted / failed；`agent_loop_stopped` | 红卡「已中断」或「出错 / 可继续对话」 | **Basso** |
-| 长任务 | 工作中每满 10 分钟 | 紫卡「仍在工作 / 已 N 分钟」8 s，然后回动画 | — |
+| 长任务 | 工作中每满 10 分钟 | 紫卡「仍在工作 / 已 N 分钟」8 s，然后回状态卡 | — |
 | 插播 | `minitoo.py say '已发邮件'` | 自定义文字卡（≤ 3 行 × 8 字） | — |
 
-多会话并行时的显示优先级：需要你 > 工作中 > 未回答 > 已完成/出错（停留 60 s）> 时钟。
-免打扰（默认 23:00–08:00）：不响、亮度 0 + 熄屏；早 08:00 亮屏 + 亮度 60 + 重推当前状态。
+**多任务并发**（2026-12-09 定稿）：
+- 队列 = 正在工作 / 需要你 / 未回答的会话；底部条始终显示总数与各自状态。
+- 屏幕按**不同状态**出卡（两个都在「正在思考」只占一张卡，避免无意义的反复推图）；有多张不同状态的卡时**每 5 s 轮播**（`rotation_s`），「需要你」排第一。
+- 某会话结束时，若还有别的会话在跑，它的「已完成/出错」卡**闪 10 s**（`flash_s`）再回到轮播；没有别的会话在跑就按 60 s 常规停留。
+- 2 s 内结束的多个会话只响一次提示音（`chime_coalesce_s`）。
+- 只收到 `pre_llm_call`、之后再也没有事件的会话 6 小时后自动忽略（`session_idle_prune_h`，客户端崩溃留下的僵尸）。
+- 免打扰（默认 23:00–08:00）：不响、亮度 0 + 熄屏；早 08:00 亮屏 + 亮度 60 + 重推当前状态。
 
 ## 架构
 
@@ -63,7 +70,7 @@ hermes gateway restart                             # 网关只在启动时读 ho
 升级：`git pull && launchctl kickstart -k gui/$(id -u)/io.github.neon9809.minitoo-status`。
 卸载：`launchctl bootout gui/$(id -u)/io.github.neon9809.minitoo-status`，删 plist，`hermes config set hooks.outbound '[]'`。
 
-配置文件 `~/.hermes/minitoo-status.json`（模板 `minitoo-status.example.json`，缺省值在 `minitoo_status.py::DEFAULT_CONFIG`）：音量 `volume.device`（0–15）、免打扰时段 `quiet_hours`、亮度、铃声、各停留时长、工作中画法 `animation.mode`。
+配置文件 `~/.hermes/minitoo-status.json`（模板 `minitoo-status.example.json`，缺省值在 `minitoo_status.py::DEFAULT_CONFIG`）：音量 `volume.device`（0–15）、免打扰 `quiet_hours`、亮度、铃声、轮播间隔 `rotation_s`、插播卡停留 `done_linger_s`、编辑项见文件注释。
 日志 `~/.hermes/logs/minitoo-status.log`（launchd 早期输出在同目录 `*.launchd.log`）。
 
 ## macOS 专有坑（全部真机踩出）
@@ -76,7 +83,8 @@ hermes gateway restart                             # 网关只在启动时读 ho
 6. **A2DP 出声 + BLE 已连接 ⇒ 音箱 BLE 串口挂死**（见上）。**断连后 1–2 s 内立刻重连也会**（守护进程被 kill 后瞬间重启时复现），**放音结束后 ~2 s 内重连同样会**（成功的周期都在 10 s 以上）——普通断连等 5 s、放音后等 15 s 再连；连续 3 次「连上但无 ACK」即判定挂死，日志报错并每 5 分钟重试，直到音箱断电重启。
 7. 远程桌面（屏幕共享/VNC）不影响：只传画面、不碰蓝牙；音频流绑定到音箱设备而非默认输出。真正的断链原因是音箱电池模式自动关机或 Mac 睡眠——放音前 `ensure_device()` 会按需重连 A2DP。
 8. `timeout` 命令在 macOS 上不存在（没有 coreutils），脚本里别用。
-9. 固件在收 0x8B 图期间会在当前画面上叠一个自带的沙漏转圈，图案改不了；所以工作状态先推小卡（沙漏只闪 4 s），大动画放到「正在思考」之后再推。
+9. 固件在收 0x8B 图期间会在当前画面上叠一个自带的沙漏转圈，图案改不了；状态卡都是单帧（约 4 KB、1 s 上屏），所以沙漏只闪一下。
+10. **不要中途取消一次已开始的 0x8B 上传**（分块传输被打断后固件可能挂死）：守护进程现在只在开传前判断「这张卡是否已被更新请求取代」，传起来就传完；SIGTERM 也会等当前上传完成再退出（守护进程重启/升级前请用 `launchctl kickstart -k`，别 `kill -9`）。
 
 ## 验证清单（真机全部通过）
 

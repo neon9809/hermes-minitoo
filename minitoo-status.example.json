@@ -12,7 +12,11 @@
   "attention_repeat_s": [10],
   "long_task_minutes": 10,
   "long_card_s": 8,
+  "flash_s": 10,
+  "rotation_s": 5,
+  "chime_coalesce_s": 2.0,
+  "session_idle_prune_h": 6.0,
   "sounds": {"done": "Glass", "attention": "Ping", "error": "Basso"},
   "audio": {"ble_offline": true},
-  "animation": {"mode": "thinking_then_hermes", "hermes_after_s": 20, "speed_ms": 150, "jpeg_quality": 85, "thinking_quality": 70}
+  "animation": {"working_after_s": 60, "speed_ms": 300, "thinking_quality": 70}
 }
