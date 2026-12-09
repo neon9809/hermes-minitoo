@@ -99,7 +99,7 @@ terminal("python3 $S/minitoo.py status")                          # 状态守护
 - PipeWire 在无桌面 NAS 上要用 `main-systemwide` profile，否则蓝牙监听不启动（见 Prerequisites）
 - 设备 2 秒一次心跳 `04 F7 55 4E 6F 62 …`（BlueZ 上可见；macOS/CoreBluetooth 静听收不到，存活检查得发 `09` 探测），解析时别把它当应答
 - **A2DP 出声时若 BLE 中央还连着，音箱 BLE 串口挂死**（无心跳、无 ACK），只能断电重启；放音前先断 BLE，放完再连（固件 2.4.0，macOS 真机复现）
-- **断连后 1–2 s 内立刻重连也可能挂死**（守护进程被 kill 后立刻重启时复现）：重连前至少留 5 s；连上 3 次都无 ACK 就判定挂死，等用户断电重启，别反复冲击
+- **断连后 1–2 s 内立刻重连也可能挂死**（守护进程被 kill 后瞬间重启时复现），**放音结束后 ~2 s 内重连同样会**（成功的周期都在 10 s 以上）：普通断连等 5 s，放音后等 15 s；连上 3 次都无 ACK 就判定挂死，等用户断电重启，别反复冲击
 - macOS：配对后第一次 connect 只起 ACL/AVRCP，要 disconnect→connect 一次 A2DP 才出现；音量以 CoreAudio 每设备音量为准（AVRCP 绝对音量会覆盖 `BD 34`）；新配对音箱会被设成系统默认输出，记得切回
 - macOS 第一次蓝牙调用不报错而是无限期挂起：系统在等「蓝牙」权限弹窗（署名 `osascript`，即网关树的责任进程）。先用 `log show` 查 tccd 的 `AUTHREQ_PROMPTING … kTCCServiceBluetoothAlways`，让用户点允许后重跑（references/macos.md §2）
 - macOS `blueutil --connect` 第一次只挂 ACL/AVRCP、A2DP 不起：`--disconnect` 再 `--connect` 一次才出现；且 macOS 会把音箱设成系统默认输出，用 SwitchAudioSource 切回去（references/macos.md §4–5）
