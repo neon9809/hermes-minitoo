@@ -33,7 +33,7 @@ CLI
 """
 from __future__ import annotations
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 import argparse
 import asyncio

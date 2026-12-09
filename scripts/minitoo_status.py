@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 import argparse
 import asyncio
@@ -31,6 +31,7 @@ import signal
 import socketserver
 import subprocess
 import sys
+import threading
 import time
 import wave
 from collections import deque
@@ -459,7 +460,7 @@ class Status:
         self._rot_idx = 0
         self._rot_next = 0.0
         self._loop_cache: dict[tuple, list[bytes]] = {}
-        self._last_chime = 0.0
+        self._last_chime: tuple[str, float] = ("", 0.0)
         self.think_ms = 300
 
     def request_tick(self, force: bool = False) -> None:
@@ -500,14 +501,16 @@ class Status:
     def chime(self, name: str) -> None:
         """Play a system sound: release the BLE link first (the speaker's BLE UART hangs
         while A2DP streams), play, then let the link reconnect and re-push the view.
-        Several sessions finishing within `chime_coalesce_s` share a single chime."""
+        Repeat chimes of the *same* sound within `chime_coalesce_s` collapse into one
+        (a burst of sessions finishing together); different sounds still both play."""
         if self.quiet:
             return
         now = time.time()
-        if now - self._last_chime < float(self.cfg.get("chime_coalesce_s", 2.0)):
-            log.info("chime %s coalesced (another sounded %.1fs ago)", name, now - self._last_chime)
+        last_name, last_t = self._last_chime
+        if last_name == name and now - last_t < float(self.cfg.get("chime_coalesce_s", 2.0)):
+            log.info("chime %s coalesced (same sound %.1fs ago)", name, now - last_t)
             return
-        self._last_chime = now
+        self._last_chime = (name, now)
         asyncio.get_running_loop().create_task(self._chime(name))
 
     async def _chime(self, name: str) -> None:
@@ -843,7 +846,8 @@ async def amain(cfg: dict) -> None:
     httpd = LocalHTTPServer((cfg["listen"]["host"], int(cfg["listen"]["port"])),
                             make_handler(status, loop, cfg["listen"]["path"]))
     httpd.daemon_threads = True
-    loop.run_in_executor(None, httpd.serve_forever)
+    # plain daemon thread: an executor thread would keep asyncio.run() waiting on shutdown
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log.info("listening on http://%s:%s%s", cfg["listen"]["host"], cfg["listen"]["port"], cfg["listen"]["path"])
 
     async def ticker() -> None:
@@ -873,7 +877,11 @@ async def amain(cfg: dict) -> None:
                                         return_when=asyncio.FIRST_COMPLETED)
     stop.set()
     # a killed process mid-upload can wedge the speaker's BLE UART: let uploads finish first
-    await speaker.wait_idle()
+    try:
+        await asyncio.wait_for(speaker.wait_idle(), timeout=15)
+    except asyncio.TimeoutError:
+        log.warning("upload did not finish in 15 s — stopping anyway")
+    httpd.shutdown()
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
