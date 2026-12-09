@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 import argparse
 import asyncio
@@ -132,7 +132,8 @@ class Speaker:
         self._suspend = 0
         self._suspend_req = False
         self._reconnect_req = False
-        self._last_drop = 0.0
+        self._last_drop = time.time()     # a fresh process also keeps the gap after a kill/restart
+        self._last_drop_suspended = False
         self._noack_streak = 0
         self._may_connect = asyncio.Event()
         self._may_connect.set()
@@ -165,9 +166,11 @@ class Speaker:
     async def run(self) -> None:
         while True:
             await self._may_connect.wait()
-            # Firmware quirk: a fresh LE connection that arrives within a couple of seconds of
-            # the previous disconnect can leave the speaker's BLE UART dead (connected, no ACKs).
-            gap = 5.0 - (time.time() - self._last_drop)
+            # Firmware quirks: a fresh LE connection arriving within a few seconds of the previous
+            # disconnect, or within ~10 s of A2DP audio ending, can leave the speaker's BLE UART
+            # dead (connected, no ACKs). Normal drops wait 5 s; audio releases 15 s (the sound
+            # itself takes ~3 s, so this is ≥12 s of silence before the link comes back).
+            gap = (15.0 if self._last_drop_suspended else 5.0) - (time.time() - self._last_drop)
             if gap > 0:
                 await asyncio.sleep(gap)
             was_suspended = False
@@ -203,6 +206,7 @@ class Speaker:
                 self.connected.clear()
                 self.pushing_key = None
                 self._last_drop = time.time()
+                self._last_drop_suspended = was_suspended
                 if not was_suspended:
                     self.shown_key = None  # a real drop resets the panel to its own clock face
             await self._may_connect.wait()
