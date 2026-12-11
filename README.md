@@ -13,6 +13,7 @@
 - **接入 Hermes**：走 `hooks.outbound`（为「turn 结束 → 推给外部看板」预留的接口），后台线程投递、不占对话热路径、无授权弹窗；子代理轮次自动忽略
 - **协议库**：`discover / info / listen / brightness / screen / notify / json / raw / animate`，亮度精确控制、24 种图标通知、160×128 自定义动画，Linux（BlueZ）与 macOS（CoreBluetooth）通用
 - **一键安装**：`./install.sh` 建 venv、装 Homebrew 工具、配对 A2DP、写配置、装 LaunchAgent、接 Hermes hook，全部幂等；升级 `git pull` 后重跑即可
+- **和放歌共存**：音箱同时被 `ncm-cli`（mpv 后端）用来放歌时自动让路——检测到播放器进程就释放 BLE、退出 15 s 后恢复，期间提示音照常叠在音乐上出（0.1.8）
 
 ## 它长什么样
 

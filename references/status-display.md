@@ -20,8 +20,9 @@
 **多任务并发**（2026-12-09 定稿）：
 - 队列 = 正在工作 / 需要你 / 未回答的会话；底部条始终显示总数与各自状态。
 - 屏幕按**不同状态**出卡（两个都在「正在思考」只占一张卡，避免无意义的反复推图）；有多张不同状态的卡时**每 5 s 轮播**（`rotation_s`），「需要你」排第一。
+- **卡片去重按最终 JPEG 的 md5 当 key**（不是状态词）：底部队列条变了（任务完成/加入）但状态词没变时也必须重推，否则会看到「任务数停在旧值」；反之两张完全相同的卡绝不重复上传。
 - 某会话结束时，若还有别的会话在跑，它的「已完成/出错」卡**闪 10 s**（`flash_s`）再回到轮播；没有别的会话在跑就按 60 s 常规停留。
-- 2 s 内结束的多个会话只响一次提示音（`chime_coalesce_s`）。
+- 2 s 内结束的多个会话只响一次提示音（`chime_coalesce_s`）——**只合并同一种声音**：同一瞬间「需要你」和「已完成」是两种声音，都要播；连续多个「已完成」才合成一声。
 - 只收到 `pre_llm_call`、之后再也没有事件的会话 6 小时后自动忽略（`session_idle_prune_h`，客户端崩溃留下的僵尸）。
 - 免打扰（默认 23:00–08:00）：不响、亮度 0 + 熄屏；早 08:00 亮屏 + 亮度 60 + 重推当前状态。
 
@@ -40,7 +41,7 @@ minitoo.py say / event ──POST /say, /hermes-events────────�
 
 - **用 `hooks.outbound` 而不是 shell hooks**：它就是为「turn 结束 → 推给 dashboard」预留的接口，事件齐全、无授权弹窗、后台线程投递（守护进程挂了也不拖慢对话）。代价：网关只在启动时读该配置，**改完要 `hermes gateway restart`**（会话内重启会被 guard 拦）。
 - **守护进程经 osascript 启动**（照抄 Hermes 网关的 LaunchAgent 写法）：macOS 按责任进程记蓝牙授权，`/usr/bin/osascript` 已有授权，子进程继承，不会再弹窗。
-- **放音时先释放 BLE**（`audio.ble_offline: true`）：固件 2.4.0 在 A2DP 出声且 BLE 中央已连接时，BLE 串口会挂死（心跳停、所有命令无 ACK），只能断电恢复。守护进程的顺序是：先把本次事件的卡片推上屏 → 等上传完 → 断 BLE → 放音 → 重连（实测 2–9 s）→ 面板保留那帧，不重推。所以「需要你」/「已完成」的提示音比卡片晚 3–4 s。
+- **放音时先释放 BLE**（`audio.ble_offline: true`）：固件 2.4.0 在 A2DP 出声且 BLE 中央已连接时，BLE 串口会挂死（心跳停、所有命令无 ACK），只能断电恢复。守护进程的顺序是：先把本次事件的卡片推上屏 → 等上传完 → 断 BLE → 放音 → 等 15 s 再重连（放音结束 ~2 s 内重连会挂死）→ 面板保留那帧，不重推。所以「需要你」/「已完成」的提示音比卡片晚 3–4 s，BLE 回来后大约 10–15 s。
 - macOS 下收不到设备心跳：CoreBluetooth 静听 20 s 零帧，只有发命令才有回应（`references/macos.md`）。守护进程的链路存活检查改成每 10 s 发一次 GET 音量（`09`）等 ACK，连续无 ACK 才重连。
 
 ## 安装（macOS）
@@ -73,6 +74,24 @@ hermes gateway restart                             # 网关只在启动时读 ho
 配置文件 `~/.hermes/minitoo-status.json`（模板 `minitoo-status.example.json`，缺省值在 `minitoo_status.py::DEFAULT_CONFIG`）：音量 `volume.device`（0–15）、免打扰 `quiet_hours`、亮度、铃声、轮播间隔 `rotation_s`、插播卡停留 `done_linger_s`、编辑项见文件注释。
 日志 `~/.hermes/logs/minitoo-status.log`（launchd 早期输出在同目录 `*.launchd.log`）。
 
+## 外部播放器（ncm-cli / mpv）共存（0.1.8）
+
+音箱同时被网易云 `ncm-cli`（mpv 后端）用来放歌时，**不能**用放提示音那套「断 BLE → 放 → 15 s 后重连」——音乐一放几分钟。0.1.8 加了 **music hold**：
+
+- **自动**（默认开，`music.auto_hold`）：`music_watcher` 每秒 `pgrep -x mpv`；发现播放器进程 → `hold("auto", True)`：等当前上传收尾后释放 BLE 并一直保持；播放器退出 → 15 s 宽限（`release_grace_s`）后恢复 BLE 并强制重推当前卡片。
+- **手动**：`POST /music/hold {"on": true|false}` 或 `minitoo.py music on|off`；播放器不是 mpv 时用（`music.player_process` 可改）。
+- **提示音照常叠加**：hold 期间 `_chime` 走 `audio.play(name, music=True)`——**不动 CoreAudio 设备音量**（那会覆盖 mpv 的音量）、跳过 0.8 s 蓝牙起流等待、用采样增益（`music.chime_gain`，默认 2.5）保证听得见；CoreAudio 把我们的流和 mpv 的流混在同一个 sink 上。实测日志：`played attention on device Divoom MiniToo-Audio (over music)`。
+- 面板：hold 期间**屏幕停在最后一帧**（固件限制，不是 bug），期间的状态卡在恢复后一次性补上；`/state` 多出 `holds`、`player_running`、`player_process`。
+- `Speaker.suspend()` 是计数器，hold 期间只取一次（`_held`），否则 on/off/on/off 快速切换会漏计数、链路再也回不来。
+
+配置（`~/.hermes/minitoo-status.json`，缺省即下值）：
+
+```json
+"music": {"auto_hold": true, "player_process": "mpv", "release_grace_s": 15.0, "chime_gain": 2.5}
+```
+
+验证（真机）：`minitoo.py music on` → `/state` 的 `holds:["manual"]`、日志 `music hold on … BLE link released for audio`；此时 `minitoo.py event on_human_input_request --extra '{"kind":"clarify"}'` → 日志 `played attention … (over music)` 且无 `BLE link down`；`music off` → 15 s 后 `BLE connected` + `shown idle:HH:MM`。
+
 ## macOS 专有坑（全部真机踩出）
 
 1. **蓝牙授权弹窗署名是 osascript**：Hermes 网关树里的所有进程（含本守护进程）都归它；系统设置 → 隐私与安全性 → 蓝牙 里给 osascript 打开即可。授权前 bleak 会无限等待（不像 Linux 直接报错）。
@@ -84,12 +103,13 @@ hermes gateway restart                             # 网关只在启动时读 ho
 7. 远程桌面（屏幕共享/VNC）不影响：只传画面、不碰蓝牙；音频流绑定到音箱设备而非默认输出。真正的断链原因是音箱电池模式自动关机或 Mac 睡眠——放音前 `ensure_device()` 会按需重连 A2DP。
 8. `timeout` 命令在 macOS 上不存在（没有 coreutils），脚本里别用。
 9. 固件在收 0x8B 图期间会在当前画面上叠一个自带的沙漏转圈，图案改不了；状态卡都是单帧（约 4 KB、1 s 上屏），所以沙漏只闪一下。
-10. **不要中途取消一次已开始的 0x8B 上传**（分块传输被打断后固件可能挂死）：守护进程现在只在开传前判断「这张卡是否已被更新请求取代」，传起来就传完；SIGTERM 也会等当前上传完成再退出（守护进程重启/升级前请用 `launchctl kickstart -k`，别 `kill -9`）。
+10. **不要中途取消一次已开始的 0x8B 上传**（分块传输被打断后固件可能挂死）：守护进程只在开传前判断「这张卡是否已被更新请求取代」，传起来就传完。
+11. **守护进程重启要能干净退出**：`launchctl kickstart -k` 是「先起新进程、旧进程还在收尾」——旧进程退出时必须先关监听端口再等上传完成（否则新进程 bind 报 `Address already in use` 崩溃、30 s 节流重试），新进程启动时端口被占要重试 ~25 s；`serve_forever` 跑在守护线程里，别放默认执行器（`asyncio.run()` 收尾会一直等执行器线程，进程永不退出，SIGTERM 也救不回）。验证：连续两次 `kickstart -k`，第二次日志里应直接 `listening` 且 `pgrep -f minitoo_status.py` 只有一个 python 进程。
 
 ## 验证清单（真机全部通过）
 
 - `python3 $S/minitoo.py status` → `BLE connected · shown=idle:HH:MM`；音箱显示时钟。
-- `event pre_llm_call` → 4 s 内「正在思考」卡，20 s 后赫尔墨斯动画；`event on_human_input_request --extra '{"kind":"clarify"}'` → 「需要你」上屏，3 s 后 Ping，10 s 后再响一次；`event on_human_input_resolved --extra '{"outcome":"answered"}'` → 「正在思考」回来；`event post_llm_call` → 「已完成」上屏，3 s 后 Glass。
+- `event pre_llm_call` → 1–2 s 内「正在思考」单帧卡上屏（满 60 s 转「正在工作」），底部队列条随任务数变化立即重推；`event on_human_input_request --extra '{"kind":"clarify"}'` → 「需要你」上屏，3 s 后 Ping，10 s 后再响一次；有别的任务在跑时两张卡每 5 s 轮播；`event on_human_input_resolved --extra '{"outcome":"answered"}'` → 「正在思考」回来；`event post_llm_call` → 「已完成」上屏，3 s 后 Glass。
 - 日志里每次放音都是 `shown <卡>` → `BLE link released for audio` → `played … on device Divoom MiniToo-Audio` → `BLE connected`，之后无重复推送。
 - 免打扰：日志 `quiet hours start → brightness 0` 后事件不响不推；到点 `quiet hours end → brightness 60` 并重推当前状态。
 - BLE 存活：无操作时每 10 s 一次 `09` 探测，无 ACK 则 `BLE link down` 重连。

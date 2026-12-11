@@ -18,5 +18,6 @@
   "session_idle_prune_h": 6.0,
   "sounds": {"done": "Glass", "attention": "Ping", "error": "Basso"},
   "audio": {"ble_offline": true},
+  "music": {"auto_hold": true, "player_process": "mpv", "release_grace_s": 15.0, "chime_gain": 2.5},
   "animation": {"working_after_s": 60, "speed_ms": 300, "thinking_quality": 70}
 }

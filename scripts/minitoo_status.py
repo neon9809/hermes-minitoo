@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 
 import argparse
 import asyncio
@@ -79,6 +79,13 @@ DEFAULT_CONFIG = {
     "session_idle_prune_h": 6.0,             # a working session with no events for this long is dropped
     "animation": {"working_after_s": 60, "speed_ms": 300, "thinking_quality": 70},
     "clock_refresh_s": 60,
+    # External A2DP playback (ncm-cli → mpv) sharing the speaker with our chimes.
+    "music": {
+        "auto_hold": True,          # hold the BLE link down while the player process is running
+        "player_process": "mpv",    # pgrep -x name
+        "release_grace_s": 15.0,    # keep BLE down this long after playback ends (firmware quirk)
+        "chime_gain": 2.5,          # chime sample gain while music owns the device volume
+    },
 }
 
 log = logging.getLogger("minitoo-status")
@@ -108,6 +115,16 @@ def load_config(path: Path | None) -> dict:
             else:
                 cfg[k] = v
     return cfg
+
+
+def player_running(name: str) -> bool:
+    """True while an external player process (e.g. mpv started by ncm-cli) is alive."""
+    try:
+        r = subprocess.run(["/usr/bin/pgrep", "-x", name], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0
+    except Exception as e:  # noqa: BLE001
+        log.warning("pgrep %s failed: %s", name, e)
+        return False
 
 
 # ───────────────────────── speaker link (BLE) ─────────────────────────
@@ -402,8 +419,13 @@ class Audio:
             time.sleep(0.5)
         return None
 
-    def play(self, name: str) -> bool:
-        """Blocking; run in a worker thread. Returns True if a sound was actually played."""
+    def play(self, name: str, music: bool = False) -> bool:
+        """Blocking; run in a worker thread. Returns True if a sound was actually played.
+
+        `music=True` means an external player already owns the A2DP stream: then we must NOT
+        touch the CoreAudio device volume (mpv's volume lives there) and we skip the BT spin-up
+        wait; the chime is made audible with a sample gain instead. CoreAudio mixes our stream
+        with mpv's on the same device, so both are heard."""
         loaded = self.sounds.get(name)
         if not loaded:
             return False
@@ -411,18 +433,28 @@ class Audio:
             idx = self.ensure_device()
             if idx is None:
                 return False
-            ca_volume.set_volume_by_name(self.cfg["speaker"]["audio_name"], self.cfg["volume"]["device"] / 15.0)
             sr, data = loaded
+            if music:
+                gain = float(self.cfg.get("music", {}).get("chime_gain", 2.5))
+                if gain != 1.0:
+                    import numpy as np
+                    data = np.clip(data.astype(np.float32) * gain, -32768, 32767).astype("<i2")
+                spin_up = 0.2
+            else:
+                ca_volume.set_volume_by_name(self.cfg["speaker"]["audio_name"],
+                                             self.cfg["volume"]["device"] / 15.0)
+                spin_up = 0.8
             import sounddevice as sd
             try:
                 stream = sd.OutputStream(device=idx, samplerate=sr, channels=data.shape[1], dtype="int16", blocksize=0)
                 stream.start()
-                time.sleep(0.8)  # let the BT audio link spin up before the first sample
+                time.sleep(spin_up)  # let the BT audio link spin up before the first sample
                 stream.write(data)
                 time.sleep(0.35)
                 stream.stop()
                 stream.close()
-                log.info("played %s on device %s", name, sd.query_devices(idx)["name"])
+                log.info("played %s on device %s%s", name, sd.query_devices(idx)["name"],
+                         " (over music)" if music else "")
                 return True
             except Exception as e:  # noqa: BLE001
                 log.warning("play %s failed: %s", name, e)
@@ -463,6 +495,11 @@ class Status:
         self._loop_cache: dict[tuple, list[bytes]] = {}
         self._last_chime: tuple[str, float] = ("", 0.0)
         self.think_ms = 300
+        # Reasons the BLE link is deliberately held down for external A2DP playback
+        # ("auto" = the player process watcher, "manual" = POST /music/hold).
+        self.holds: set[str] = set()
+        self._hold_seq = 0
+        self._held = False             # Speaker.suspend() taken for the current hold episode
 
     def request_tick(self, force: bool = False) -> None:
         """Schedule one tick; collapses bursts of events into a single refresh."""
@@ -499,6 +536,45 @@ class Status:
         s, e = h * 60 + m, eh * 60 + em
         return s <= cur < e if s <= e else (cur >= s or cur < e)
 
+    async def hold(self, key: str, on: bool) -> None:
+        """Keep the BLE link down while an external player streams to the speaker.
+
+        Firmware 2.4.0 wedges its BLE UART when A2DP plays with a BLE central attached, so the
+        panel is frozen on its last frame for the duration (it comes back with a forced
+        re-push afterwards). Chimes keep working — they overlay on the same A2DP sink.
+        The three phases (release → grace → resume) live in _hold_release, so a new hold can
+        cancel a pending grace without racing the link back up. Speaker.suspend() is a counter:
+        release the link exactly once per hold episode (_held), or the counter leaks and the
+        link never comes back."""
+        if on:
+            if key in self.holds:
+                return
+            self.holds.add(key)
+            self._hold_seq += 1           # cancel any grace sleep still waiting for its turn
+            if not self._held:
+                self._held = True
+                log.info("music hold on (%s) — releasing the BLE link", key)
+                await self.sp.wait_idle()
+                await self.sp.suspend()
+            return
+        if key not in self.holds:
+            return
+        self.holds.discard(key)
+        if self.holds:
+            return
+        self._hold_seq += 1
+        asyncio.get_running_loop().create_task(self._hold_release(self._hold_seq))
+
+    async def _hold_release(self, seq: int) -> None:
+        grace = float(self.cfg.get("music", {}).get("release_grace_s", 15.0))
+        log.info("music hold off — BLE back in %.0f s", grace)
+        await asyncio.sleep(grace)      # a reconnect within ~10 s of audio ending wedges the UART
+        if seq != self._hold_seq or self.holds:
+            return                      # playback restarted meanwhile; stay down
+        self._held = False
+        await self.sp.resume()
+        self.request_tick(force=True)   # the panel missed every card pushed while it was dark
+
     def chime(self, name: str) -> None:
         """Play a system sound: release the BLE link first (the speaker's BLE UART hangs
         while A2DP streams), play, then let the link reconnect and re-push the view.
@@ -515,7 +591,8 @@ class Status:
         asyncio.get_running_loop().create_task(self._chime(name))
 
     async def _chime(self, name: str) -> None:
-        if self.cfg.get("audio", {}).get("ble_offline", True):
+        music = bool(self.holds)      # external playback owns the A2DP link — don't fight it
+        if self.cfg.get("audio", {}).get("ble_offline", True) and not music:
             # let the card for this very event land on the panel first, then release the link —
             # the panel keeps that frame while the link is away
             if self._tick_task is not None:
@@ -529,10 +606,11 @@ class Status:
                 await self.sp.wait_idle()
             await self.sp.suspend()
         try:
-            await asyncio.get_running_loop().run_in_executor(None, self.audio.play, name)
+            await asyncio.get_running_loop().run_in_executor(None, self.audio.play, name, music)
             await asyncio.sleep(0.5)  # A2DP stream teardown before the BLE link comes back
         finally:
-            await self.sp.resume()
+            if not music:
+                await self.sp.resume()
         if not self.quiet:
             self.request_tick()
 
@@ -787,6 +865,9 @@ def make_handler(status: Status, loop: asyncio.AbstractEventLoop, path: str):
                     "quiet": status.quiet,
                     "ble_connected": status.sp.d is not None,
                     "shown": status.sp.shown_key,
+                    "holds": sorted(status.holds),
+                    "player_running": player_running(status.cfg.get("music", {}).get("player_process", "mpv")),
+                    "player_process": status.cfg.get("music", {}).get("player_process", "mpv"),
                     "sessions": [{"sid": s.sid, "state": s.state, "kind": s.kind,
                                   "age_s": int(time.time() - s.since), "child": s.child}
                                  for s in status.sessions.values()],
@@ -816,6 +897,12 @@ def make_handler(status: Status, loop: asyncio.AbstractEventLoop, path: str):
             if self.path == "/say":
                 loop.call_soon_threadsafe(status.handle, "say", p)
                 return self._json(200, {"ok": True})
+            if self.path == "/music/hold":
+                # {"on": true|false} — an external player (ncm-cli/mpv) is about to stream to the
+                # speaker, or has stopped. Optional: the watcher does this automatically.
+                on = bool(p.get("on", True))
+                loop.call_soon_threadsafe(asyncio.ensure_future, status.hold("manual", on))
+                return self._json(200, {"ok": True, "on": on})
             self._json(404, {"error": "unknown path"})
     return H
 
@@ -886,7 +973,29 @@ async def amain(cfg: dict) -> None:
             while speaker.connected.is_set():
                 await asyncio.sleep(1)
 
-    tasks = [asyncio.create_task(speaker.run()), asyncio.create_task(ticker()), asyncio.create_task(renderer())]
+    async def music_watcher() -> None:
+        """Follow an external player process (ncm-cli → mpv): hold the BLE link down while it
+        streams to the speaker, release it a grace period after it exits."""
+        mcfg = cfg.get("music", {})
+        if not mcfg.get("auto_hold", True):
+            return
+        name = str(mcfg.get("player_process", "mpv"))
+        held = False
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                running = await loop_run_in_thread(player_running, name)
+                if running and not held:
+                    held = True
+                    await status.hold("auto", True)
+                elif not running and held:
+                    held = False
+                    await status.hold("auto", False)
+            except Exception:  # noqa: BLE001
+                log.exception("music watcher failed")
+
+    tasks = [asyncio.create_task(speaker.run()), asyncio.create_task(ticker()),
+             asyncio.create_task(renderer()), asyncio.create_task(music_watcher())]
     done, _pending = await asyncio.wait([*tasks, asyncio.create_task(stop.wait())],
                                         return_when=asyncio.FIRST_COMPLETED)
     stop.set()

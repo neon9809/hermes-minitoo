@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.8
+
+### 新增
+- 外部播放器共存（music hold）：音箱同时被 `ncm-cli`（mpv 后端）用来放歌时，守护进程每秒 `pgrep -x mpv`，播放器在线就释放并保持 BLE 断开、退出后 15 s 恢复并强制重推卡片。固件 2.4.0 在 A2DP 出声且 BLE 中央连着时 BLE 串口会挂死，以前只能停掉守护进程。
+- 手动接口 `POST /music/hold {"on": true|false}` 与 `minitoo.py music on|off`；`/state` 增加 `holds` / `player_running` / `player_process`。
+- 放歌期间的提示音叠在音乐上出：不动 CoreAudio 设备音量（否则覆盖 mpv 的音量）、跳过蓝牙起流等待、改用采样增益（`music.chime_gain`）。
+
+### 说明
+- 放歌期间音箱屏幕停在最后一帧（固件限制），期间的状态卡在 BLE 恢复后一次性补上。
+- 配置项 `music`（`auto_hold` / `player_process` / `release_grace_s` / `chime_gain`）缺省即生效，无需改配置文件。
+
 ## 0.1.7
 
 ### 修复

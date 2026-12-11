@@ -419,9 +419,15 @@ def daemon_cmd(a: argparse.Namespace) -> None:
         if a.cmd == "status":
             st = _json.loads(_daemon("GET", "/state"))
             print(f"BLE {'connected' if st['ble_connected'] else 'DOWN'} · shown={st['shown']} · quiet={st['quiet']}")
+            if st.get("holds"):
+                print(f"  music hold: {', '.join(st['holds'])}"
+                      + (f" · player {st.get('player_process', 'mpv')} running" if st.get("player_running") else ""))
             for s in st["sessions"]:
                 print(f"  {s['state']:<16} {s['sid']:<28} kind={s['kind'] or '-':<8} age={s['age_s']}s"
                       + ("  (child, ignored)" if s["child"] else ""))
+            return
+        if a.cmd == "music":
+            print(_daemon("POST", "/music/hold", {"on": a.state == "on"}))
             return
         if a.cmd == "say":
             print(_daemon("POST", "/say", {"text": a.text, "linger_s": a.linger}))
@@ -470,6 +476,8 @@ async def main() -> None:
     p.add_argument("text"); p.add_argument("--linger", type=float, default=30)
     p = sub.add_parser("event", help="feed a synthetic Hermes event to the daemon (testing)")
     p.add_argument("name"); p.add_argument("--session", default="sess_manual"); p.add_argument("--extra", default="{}")
+    p = sub.add_parser("music", help="hold/release the BLE link for external playback (ncm-cli/mpv)")
+    p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("listen"); p.add_argument("sec", nargs="?", type=float, default=10.0)
     p = sub.add_parser("brightness"); p.add_argument("level", type=int)
     p = sub.add_parser("screen"); p.add_argument("state", choices=["on", "off"])
@@ -479,7 +487,7 @@ async def main() -> None:
     p = sub.add_parser("animate"); p.add_argument("images", nargs="+"); p.add_argument("--speed", type=int, default=150)
     a = ap.parse_args()
 
-    if a.cmd in ("status", "say", "event"):
+    if a.cmd in ("status", "say", "event", "music"):
         return daemon_cmd(a)
     if a.cmd == "discover":
         found = await discover()
