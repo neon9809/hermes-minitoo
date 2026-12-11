@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.8"
+__version__ = "0.1.9"
 
 import argparse
 import asyncio
@@ -28,12 +28,14 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import signal
 import socketserver
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import wave
 from collections import deque
 from dataclasses import dataclass, field
@@ -86,6 +88,16 @@ DEFAULT_CONFIG = {
         "release_grace_s": 15.0,    # keep BLE down this long after playback ends (firmware quirk)
         "chime_gain": 2.5,          # chime sample gain while music owns the device volume
     },
+    # Service hub: other skills register long-running services here (POST /services/register);
+    # the daemon starts them on boot, revives them when they die (with a per-hour budget) and
+    # exposes start/stop. See references/service-hub.md.
+    "services": {
+        "registry": "",             # default: ~/.hermes/minitoo-services.json
+        "supervise": True,          # False = keep the registry, but never start/revive anything
+        "check_s": 10.0,            # supervision interval
+        "max_restarts_h": 6,        # per-service auto-restart budget per hour, then suppressed
+        "allow_remote": False,      # allow start/stop over a non-loopback listener (dangerous)
+    },
 }
 
 log = logging.getLogger("minitoo-status")
@@ -125,6 +137,235 @@ def player_running(name: str) -> bool:
     except Exception as e:  # noqa: BLE001
         log.warning("pgrep %s failed: %s", name, e)
         return False
+
+
+# ───────────────────────── service hub ─────────────────────────
+class ServiceError(Exception):
+    pass
+
+
+class Services:
+    """Registry + supervisor for long-running services owned by other skills.
+
+    Another skill's install script POSTs /services/register once; from then on this daemon
+    starts the service on boot, revives it when it dies (within a per-hour budget) and offers
+    start/stop/restart on 127.0.0.1. Registry file: ~/.hermes/minitoo-services.json.
+
+    Spawned processes are detached (start_new_session=True) so they survive a daemon restart.
+    Liveness is judged by the service's `health` URL when it has one — that way an instance
+    started manually or by another supervisor is recognised instead of double-started.
+    Start/stop mutations are refused over a non-loopback listener unless configured otherwise:
+    this endpoint launches arbitrary processes, and the registry lives next to the speaker's
+    own daemon on purpose — it is not a general RCE service for the LAN.
+    """
+
+    def __init__(self, cfg: dict, listen_host: str = "127.0.0.1") -> None:
+        s = cfg.get("services", {})
+        self.registry = Path(s.get("registry") or (HERMES_HOME / "minitoo-services.json"))
+        self.check_s = float(s.get("check_s", 10.0))
+        self.max_restarts_h = int(s.get("max_restarts_h", 6))
+        self.supervise = bool(s.get("supervise", True))
+        self.allow_remote = bool(s.get("allow_remote", False))
+        self.remote_listener = listen_host not in ("", "127.0.0.1", "localhost")
+        self.lock = threading.RLock()
+        self.entries: dict[str, dict] = {}
+        self.pids: dict[str, int] = {}               # name → pid this daemon spawned
+        self.restarts: dict[str, list[float]] = {}   # name → auto-start times within the last hour
+        self._budget_logged: set[str] = set()
+        self.log_dir = LOG_FILE.parent / "services"
+        self.load()
+
+    # ── registry ──
+    def load(self) -> None:
+        try:
+            data = json.loads(self.registry.read_text("utf-8"))
+            self.entries = {str(k): v for k, v in (data.get("services") or {}).items()
+                            if isinstance(v, dict) and isinstance(v.get("cmd"), list)}
+        except (OSError, ValueError):
+            self.entries = {}
+
+    def save(self) -> None:
+        self.registry.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.registry.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"version": 1, "services": self.entries}, ensure_ascii=False, indent=2) + "\n", "utf-8")
+        os.replace(tmp, self.registry)
+
+    @staticmethod
+    def _validate(name: str, e: dict) -> dict:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", str(name)):
+            raise ServiceError("name 只能是小写字母/数字/-/_，≤40 字符")
+        cmd = e.get("cmd")
+        if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) and x.strip() for x in cmd)):
+            raise ServiceError("cmd 必须是非空字符串数组，例如 ['/usr/bin/python3', '/path/to/server.py']")
+        out: dict = {"cmd": cmd, "autostart": bool(e.get("autostart", True))}
+        for k in ("health", "cwd", "note", "url"):
+            if e.get(k):
+                out[k] = str(e[k])
+        if e.get("port"):
+            out["port"] = int(e["port"])
+        return out
+
+    def register(self, name: str, entry: dict) -> dict:
+        """Upsert one entry; unknown keys are dropped, existing keys survive when omitted."""
+        with self.lock:
+            merged = {**self.entries.get(name, {}), **self._validate(name, entry)}
+            self.entries[name] = merged
+            self.save()
+            log.info("service registered: %s (autostart=%s)", name, merged["autostart"])
+            return dict(merged)
+
+    def remove(self, name: str) -> dict:
+        with self.lock:
+            if name not in self.entries:
+                raise ServiceError(f"没有注册过 {name}")
+            if self.alive(name):
+                raise ServiceError(f"{name} 还在运行，先 /services/{name}/stop 再删除")
+            del self.entries[name]
+            self.pids.pop(name, None)
+            self.save()
+            log.info("service removed: %s", name)
+            return {"ok": True, "message": f"{name} 已从注册表删除"}
+
+    # ── liveness ──
+    def _ps_line(self, pid: int) -> str:
+        try:
+            r = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="],
+                               capture_output=True, text=True, timeout=5)
+            return (r.stdout or "").strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _our_pid(self, name: str) -> int | None:
+        """The pid we spawned, if it is still that very process (not a recycled pid)."""
+        pid = self.pids.get(name)
+        if not pid:
+            return None
+        line = self._ps_line(pid)
+        # match on the last cmd element (usually the script path); a resolved interpreter
+        # path (e.g. a venv python) won't literally match cmd[0], the script will
+        return pid if line and str(self.entries[name]["cmd"][-1]) in line else None
+
+    def _health_ok(self, name: str) -> bool:
+        url = self.entries[name].get("health")
+        if not url:
+            return False
+        try:
+            with urllib.request.urlopen(url, timeout=2.5) as r:
+                return 200 <= r.status < 400
+        except Exception:  # noqa: BLE001
+            return False
+
+    def alive(self, name: str) -> bool:
+        with self.lock:
+            if name not in self.entries:
+                return False
+        return bool(self._our_pid(name)) or self._health_ok(name)
+
+    # ── control ──
+    def start(self, name: str) -> dict:
+        with self.lock:
+            e = self.entries.get(name)
+            if not e:
+                raise ServiceError(f"没有注册过 {name}")
+            if self.alive(name):
+                return {"ok": True, "message": f"{name} 已在运行", "running": True}
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            logf = open(self.log_dir / f"{name}.log", "a")
+            try:
+                proc = subprocess.Popen(e["cmd"], cwd=e.get("cwd") or str(HERMES_HOME),
+                                        stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                                        start_new_session=True)
+            except OSError as ex:
+                raise ServiceError(f"{name} 无法启动 {e['cmd'][0]}：{ex}") from None
+            self.pids[name] = proc.pid
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            time.sleep(0.4)
+            if self._health_ok(name):
+                log.info("service %s started (pid %s, health ok)", name, proc.pid)
+                return {"ok": True, "pid": proc.pid, "running": True, "message": f"{name} 已启动"}
+            if proc.poll() is not None:
+                break   # died immediately — report instead of waiting out the timeout
+        if proc.poll() is None and not e.get("health"):
+            log.info("service %s started (pid %s, no health url)", name, proc.pid)
+            return {"ok": True, "pid": proc.pid, "running": True, "message": f"{name} 已启动（无健康检查）"}
+        raise ServiceError(f"{name} 未能启动/健康检查没过（看 {self.log_dir / (name + '.log')}）")
+
+    def stop(self, name: str) -> dict:
+        with self.lock:
+            e = self.entries.get(name)
+            if not e:
+                raise ServiceError(f"没有注册过 {name}")
+            pids: set[int] = set()
+            ours = self._our_pid(name)
+            if ours:
+                pids.add(ours)
+            elif e.get("port"):
+                # we didn't spawn it (manual start / another supervisor) — find it by port
+                try:
+                    r = subprocess.run(["/usr/sbin/lsof", "-ti", f"tcp:{e['port']}", "-sTCP:LISTEN"],
+                                       capture_output=True, text=True, timeout=8)
+                    pids |= {int(x) for x in (r.stdout or "").split() if x.isdigit()}
+                except Exception:  # noqa: BLE001
+                    pass
+            if not pids and not self._health_ok(name):
+                return {"ok": True, "message": f"{name} 没在运行"}
+        for pid in pids:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.time() + 8
+        while time.time() < deadline and self.alive(name):
+            time.sleep(0.4)
+        if self.alive(name):
+            for pid in pids:
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            time.sleep(1.0)
+        self.pids.pop(name, None)
+        if self.alive(name):
+            raise ServiceError(f"{name} 停不下来（SIGKILL 后仍有进程，手动 lsof 查）")
+        log.info("service %s stopped", name)
+        return {"ok": True, "message": f"{name} 已停止"}
+
+    # ── supervision ──
+    def supervise_once(self) -> None:
+        """One pass: revive autostart entries that died, within the per-hour budget."""
+        now = time.time()
+        for name, e in list(self.entries.items()):
+            if not e.get("autostart") or self.alive(name):
+                continue
+            if not self.supervise:
+                continue
+            tries = [t for t in self.restarts.get(name, []) if now - t < 3600]
+            self.restarts[name] = tries
+            if len(tries) >= self.max_restarts_h:
+                if name not in self._budget_logged:
+                    self._budget_logged.add(name)
+                    log.error("service %s: exceeded %d auto-restarts/hour — suppressed until the "
+                              "window rolls; start manually via /services/%s/start", name,
+                              self.max_restarts_h, name)
+                continue
+            self.restarts[name] = tries + [now]
+            self._budget_logged.discard(name)
+            try:
+                r = self.start(name)
+                log.info("service %s auto-started (%d this hour)%s", name,
+                         len(self.restarts[name]), f" — {r.get('message')}" if r.get("message") else "")
+            except Exception as ex:  # noqa: BLE001 — one bad entry must not skip the others
+                log.warning("service %s auto-start failed: %s", name, ex)
+
+    def list(self) -> list[dict]:
+        with self.lock:
+            out = []
+            for name, e in self.entries.items():
+                out.append({"name": name, "running": self.alive(name), "pid": self._our_pid(name),
+                            "autostart": bool(e.get("autostart", True)), "health": e.get("health"),
+                            "url": e.get("url"), "note": e.get("note"), "port": e.get("port")})
+            return out
 
 
 # ───────────────────────── speaker link (BLE) ─────────────────────────
@@ -846,7 +1087,7 @@ class Status:
 
 
 # ───────────────────────── HTTP ─────────────────────────
-def make_handler(status: Status, loop: asyncio.AbstractEventLoop, path: str):
+def make_handler(status: Status, loop: asyncio.AbstractEventLoop, path: str, services: Services):
     class H(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):  # quiet
             pass
@@ -858,6 +1099,21 @@ def make_handler(status: Status, loop: asyncio.AbstractEventLoop, path: str):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _ok(self, fn, *a):
+            """Run a service-hub call, mapping ServiceError to 400."""
+            try:
+                self._json(200, fn(*a))
+            except ServiceError as e:
+                self._json(400, {"error": str(e)})
+
+        def _mutation_allowed(self) -> bool:
+            # /services start/stop launches arbitrary processes: loopback only by default.
+            if services.remote_listener and not services.allow_remote:
+                self._json(403, {"error": "daemon 监听在非回环地址上：远程 start/stop 需在 config 里显式 "
+                                          "services.allow_remote=true"})
+                return False
+            return True
 
         def do_GET(self):  # noqa: N802
             if self.path == "/state":
@@ -871,9 +1127,12 @@ def make_handler(status: Status, loop: asyncio.AbstractEventLoop, path: str):
                     "sessions": [{"sid": s.sid, "state": s.state, "kind": s.kind,
                                   "age_s": int(time.time() - s.since), "child": s.child}
                                  for s in status.sessions.values()],
+                    "services": services.list(),
                 })
             if self.path == "/health":
                 return self._json(200, {"ok": True})
+            if self.path == "/services":
+                return self._json(200, {"services": services.list()})
             self._json(404, {"error": "unknown path"})
 
         def do_POST(self):  # noqa: N802
@@ -903,6 +1162,27 @@ def make_handler(status: Status, loop: asyncio.AbstractEventLoop, path: str):
                 on = bool(p.get("on", True))
                 loop.call_soon_threadsafe(asyncio.ensure_future, status.hold("manual", on))
                 return self._json(200, {"ok": True, "on": on})
+            if self.path == "/services/register":
+                if not self._mutation_allowed():
+                    return
+                name = str(p.get("name") or "")
+                return self._ok(services.register, name, p)
+            m = re.fullmatch(r"/services/([a-z0-9_-]+)/(start|stop|restart)", self.path)
+            if m:
+                if not self._mutation_allowed():
+                    return
+                name, action = m.group(1), m.group(2)
+                fn = {"start": services.start, "stop": services.stop,
+                      "restart": lambda n: (services.stop(n), services.start(n))[1]}[action]
+                return self._ok(fn, name)
+            self._json(404, {"error": "unknown path"})
+
+        def do_DELETE(self):  # noqa: N802
+            m = re.fullmatch(r"/services/([a-z0-9_-]+)", self.path)
+            if m:
+                if not self._mutation_allowed():
+                    return
+                return self._ok(services.remove, m.group(1))
             self._json(404, {"error": "unknown path"})
     return H
 
@@ -912,6 +1192,7 @@ async def amain(cfg: dict) -> None:
     speaker = Speaker(cfg["speaker"])
     audio = Audio(cfg)
     status = Status(cfg, speaker, audio)
+    services = Services(cfg, str(cfg["listen"].get("host") or "127.0.0.1"))
     await loop_run_in_thread(audio.prepare)
     await loop_run_in_thread(status.prepare)
 
@@ -938,7 +1219,7 @@ async def amain(cfg: dict) -> None:
     while httpd is None:
         try:
             httpd = LocalHTTPServer((cfg["listen"]["host"], int(cfg["listen"]["port"])),
-                                    make_handler(status, loop, cfg["listen"]["path"]))
+                                    make_handler(status, loop, cfg["listen"]["path"], services))
         except OSError as e:
             # `launchctl kickstart -k` starts this process before the old one has finished its
             # graceful shutdown (it waits for an upload); the port frees a moment later.
@@ -994,8 +1275,26 @@ async def amain(cfg: dict) -> None:
             except Exception:  # noqa: BLE001
                 log.exception("music watcher failed")
 
+    async def services_watchdog() -> None:
+        """Revive registered autostart services (this also covers the boot case: ~10 s after the
+        daemon starts, anything registered-but-down gets launched)."""
+        await asyncio.sleep(8)
+        if not services.supervise:
+            log.info("service hub: supervision disabled (services.supervise=false) — registry kept, "
+                     "%d entr%s untouched", len(services.entries), "y" if len(services.entries) == 1 else "ies")
+            return
+        if services.entries:
+            log.info("service hub: supervising %s", ", ".join(services.entries))
+        while True:
+            try:
+                await loop_run_in_thread(services.supervise_once)
+            except Exception:  # noqa: BLE001
+                log.exception("services supervise failed")
+            await asyncio.sleep(services.check_s)
+
     tasks = [asyncio.create_task(speaker.run()), asyncio.create_task(ticker()),
-             asyncio.create_task(renderer()), asyncio.create_task(music_watcher())]
+             asyncio.create_task(renderer()), asyncio.create_task(music_watcher()),
+             asyncio.create_task(services_watchdog())]
     done, _pending = await asyncio.wait([*tasks, asyncio.create_task(stop.wait())],
                                         return_when=asyncio.FIRST_COMPLETED)
     stop.set()

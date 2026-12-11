@@ -33,7 +33,7 @@ CLI
 """
 from __future__ import annotations
 
-__version__ = "0.1.7"
+__version__ = "0.1.9"
 
 import argparse
 import asyncio
@@ -429,6 +429,26 @@ def daemon_cmd(a: argparse.Namespace) -> None:
         if a.cmd == "music":
             print(_daemon("POST", "/music/hold", {"on": a.state == "on"}))
             return
+        if a.cmd == "services":
+            if a.start or a.stop or a.restart:
+                name = a.start or a.stop or a.restart
+                action = "start" if a.start else ("stop" if a.stop else "restart")
+                print(_daemon("POST", f"/services/{name}/{action}", {}))
+                return
+            st = _json.loads(_daemon("GET", "/services"))["services"]
+            if not st:
+                print("（服务注册表为空 —— install.sh 里 POST /services/register 注册）")
+            for s in st:
+                mark = "●" if s["running"] else "○"
+                line = f"{mark} {s['name']:<14} autostart={'on ' if s['autostart'] else 'off'}"
+                if s.get("pid"):
+                    line += f" pid={s['pid']}"
+                if s.get("url"):
+                    line += f"  {s['url']}"
+                if s.get("note"):
+                    line += f"  # {s['note']}"
+                print(line)
+            return
         if a.cmd == "say":
             print(_daemon("POST", "/say", {"text": a.text, "linger_s": a.linger}))
             return
@@ -478,6 +498,11 @@ async def main() -> None:
     p.add_argument("name"); p.add_argument("--session", default="sess_manual"); p.add_argument("--extra", default="{}")
     p = sub.add_parser("music", help="hold/release the BLE link for external playback (ncm-cli/mpv)")
     p.add_argument("state", choices=["on", "off"])
+    p = sub.add_parser("services", help="service hub: list registered services, or --start/--stop/--restart one")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--start", help="start a registered service")
+    g.add_argument("--stop", help="stop a registered service")
+    g.add_argument("--restart", help="restart a registered service")
     p = sub.add_parser("listen"); p.add_argument("sec", nargs="?", type=float, default=10.0)
     p = sub.add_parser("brightness"); p.add_argument("level", type=int)
     p = sub.add_parser("screen"); p.add_argument("state", choices=["on", "off"])
@@ -487,7 +512,7 @@ async def main() -> None:
     p = sub.add_parser("animate"); p.add_argument("images", nargs="+"); p.add_argument("--speed", type=int, default=150)
     a = ap.parse_args()
 
-    if a.cmd in ("status", "say", "event", "music"):
+    if a.cmd in ("status", "say", "event", "music", "services"):
         return daemon_cmd(a)
     if a.cmd == "discover":
         found = await discover()

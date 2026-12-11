@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.9
+
+### 新增
+- **服务中枢**：守护进程兼任服务注册中心 + 看门狗。其他技能的长驻服务 `POST /services/register` 注册一条（`cmd` + `health` + 可选 `port`/`autostart`），之后由守护进程负责开机拉起、崩溃自动恢复（每服务每小时预算内）、启停控制。注册表 `~/.hermes/minitoo-services.json`，接口与行为详见 `references/service-hub.md`。
+- HTTP：`GET /services`、`POST /services/register`、`POST /services/<name>/start|stop|restart`、`DELETE /services/<name>`；`/state` 增加 `services`。
+- CLI：`minitoo.py services`（列表）与 `--start/--stop/--restart <name>`。
+
+### 行为
+- 拉起的进程是 detached（独立会话），守护进程重启它们不受影响；重启后靠 `health` URL 重新识别已在跑的实例，不会双开。
+- 看门狗熔断：单服务每小时自动拉起超过 `services.max_restarts_h`（默认 6）次即熔断，手动 start 不受限。
+- `stop` 对不是自己拉起的实例按 `port` 用 `lsof` 定位 pid。
+- 安全：`/services` 的启停是「在这台机器上执行任意命令」，默认仅回环可用；守护进程绑非回环地址时写操作拒绝（403），除非显式 `services.allow_remote: true`。
+
+### 修复
+- 服务启动命令的二进制不存在时（`OSError`）也归一为可读错误，且单个坏条目不再中断整轮巡检。
+
 ## 0.1.8
 
 ### 新增

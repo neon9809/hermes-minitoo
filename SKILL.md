@@ -1,7 +1,7 @@
 ---
 name: divoom-minitoo
 description: Use when Divoom MiniToo 点音 speaker comes up; status display.
-version: 0.1.8
+version: 0.1.9
 author: neon9809
 license: MIT
 platforms: [linux, macos, windows]
@@ -40,6 +40,7 @@ metadata:
 **macOS（真机验证）**：BLE 控制一套代码直接可用；`--spp`/`a2dp_play.sh`（PipeWire）不可用，音频改走 CoreAudio——`sounddevice` 按设备名绑定音箱播放，不碰系统默认输出。`discover` 打印的是 CoreBluetooth UUID 而非 MAC，`--mac` 传 UUID（或写在 `~/.hermes/minitoo-status.json` 的 `speaker.ble_uuid`）。首次需系统蓝牙授权（调用会静默阻塞直到弹窗被点掉）+ `scripts/pair_macos.sh` 配对 A2DP。细节见 `references/macos.md`。
 
 把它当 Hermes 状态显示屏 + 提示音用：`scripts/minitoo_status.py`（LaunchAgent 守护进程，接 `hooks.outbound`），`./install.sh` 一键安装；设计、配置、坑全在 `references/status-display.md`。
+0.1.9 起守护进程还是一个**服务中枢**：其他技能的长驻服务注册一条即可由它开机拉起/看门/启停（`minitoo.py services`，接口见 `references/service-hub.md`）。
 
 ## How to Run
 
