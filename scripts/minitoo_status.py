@@ -19,7 +19,7 @@ Run:  .venv/bin/python scripts/minitoo_status.py [--config path]
 """
 from __future__ import annotations
 
-__version__ = "0.1.9"
+__version__ = "0.1.10"
 
 import argparse
 import asyncio
@@ -170,6 +170,7 @@ class Services:
         self.lock = threading.RLock()
         self.entries: dict[str, dict] = {}
         self.pids: dict[str, int] = {}               # name → pid this daemon spawned
+        self.alive_cache: dict[str, bool] = {}       # name → last known liveness (watchdog-refreshed)
         self.restarts: dict[str, list[float]] = {}   # name → auto-start times within the last hour
         self._budget_logged: set[str] = set()
         self.log_dir = LOG_FILE.parent / "services"
@@ -256,10 +257,23 @@ class Services:
             return False
 
     def alive(self, name: str) -> bool:
+        """Authoritative liveness (network + ps). Only the watchdog thread and explicit
+        start/stop call this — never a request handler: ncm-web's /api/state probes our
+        /state on every poll, so probing it back from /state would recurse forever."""
         with self.lock:
             if name not in self.entries:
                 return False
         return bool(self._our_pid(name)) or self._health_ok(name)
+
+    def refresh_alive(self) -> None:
+        """Watchdog-side liveness sweep → alive_cache. GET /services and /state read ONLY this
+        cache: a health probe from inside a request handler would recurse with ncm-web (its
+        /api/state probes our /state), piling up HTTP threads until the daemon wedges."""
+        for name in list(self.entries):
+            try:
+                self.alive_cache[name] = self.alive(name)
+            except Exception:  # noqa: BLE001
+                pass
 
     # ── control ──
     def start(self, name: str) -> dict:
@@ -333,10 +347,12 @@ class Services:
 
     # ── supervision ──
     def supervise_once(self) -> None:
-        """One pass: revive autostart entries that died, within the per-hour budget."""
+        """One pass: refresh the liveness cache, then revive autostart entries that died,
+        within the per-hour budget."""
         now = time.time()
+        self.refresh_alive()
         for name, e in list(self.entries.items()):
-            if not e.get("autostart") or self.alive(name):
+            if not e.get("autostart") or self.alive_cache.get(name):
                 continue
             if not self.supervise:
                 continue
@@ -359,10 +375,13 @@ class Services:
                 log.warning("service %s auto-start failed: %s", name, ex)
 
     def list(self) -> list[dict]:
+        """Cache-only view — never probes the network here (see refresh_alive)."""
         with self.lock:
             out = []
             for name, e in self.entries.items():
-                out.append({"name": name, "running": self.alive(name), "pid": self._our_pid(name),
+                running = self.alive_cache.get(name, False)
+                out.append({"name": name, "running": running,
+                            "pid": self.pids.get(name) if running else None,
                             "autostart": bool(e.get("autostart", True)), "health": e.get("health"),
                             "url": e.get("url"), "note": e.get("note"), "port": e.get("port")})
             return out

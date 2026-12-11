@@ -37,7 +37,7 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/services` | 列表（含 running/pid/autostart） |
+| GET | `/services` | 列表（状态为看门狗缓存，滞后 ≤ `check_s`；本接口自身不发起任何探测） |
 | GET | `/state` | 状态（新增 `services` 字段） |
 | POST | `/services/register` | 注册/更新，body 即上表字段 + `name` |
 | POST | `/services/<name>/start` | 启动（已运行则幂等返回） |
@@ -63,6 +63,12 @@ CLI：`python scripts/minitoo.py services`（列表）、`--start/--stop/--resta
 - 若把 `listen.host` 改成非回环地址，`/services/*` 的写操作默认拒绝（403），
   除非显式配置 `services.allow_remote: true` —— 不建议。
 - `services.supervise: false` 可整体关掉看门狗（注册表保留，仅不自动拉起）。
+
+## 测试改动（禁止起第二个守护进程实例）
+
+两个 `minitoo_status.py` 实例会抢音箱的 BLE 中央角色，正好触发固件「A2DP/BLE 挂死」的死法——验证改动的唯一安全方式是离线脚本：进程内 `import minitoo_status`，直接实例化 `Services`（临时注册表，`cmd` 用 `/bin/sleep 61` 这类假服务）和 `make_handler`（假 status 的 SimpleNamespace + 临时端口），把注册/启停/熔断预算/HTTP 路由全部过一遍；BLE 相关不碰。
+
+macOS 细节：`lsof` 在 `/usr/sbin` 不在 `/usr/bin`；「别人的实例按端口 stop」用真实子进程测——别拿测试进程自己当假服务，那会变成杀自己。
 
 ## 注册一个服务的最小示例
 
