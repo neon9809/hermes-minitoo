@@ -103,6 +103,7 @@ terminal("python3 $S/minitoo.py status")                          # 状态守护
 - **断连后 1–2 s 内立刻重连也可能挂死**（守护进程被 kill 后瞬间重启时复现），**放音结束后 ~2 s 内重连同样会**（成功的周期都在 10 s 以上）：普通断连等 5 s，放音后等 15 s；连上 3 次都无 ACK 就判定挂死，等用户断电重启，别反复冲击
 - macOS：配对后第一次 connect 只起 ACL/AVRCP，要 disconnect→connect 一次 A2DP 才出现；音量以 CoreAudio 每设备音量为准（AVRCP 绝对音量会覆盖 `BD 34`）；新配对音箱会被设成系统默认输出，记得切回
 - macOS 第一次蓝牙调用不报错而是无限期挂起：系统在等「蓝牙」权限弹窗（署名 `osascript`，即网关树的责任进程）。先用 `log show` 查 tccd 的 `AUTHREQ_PROMPTING … kTCCServiceBluetoothAlways`，让用户点允许后重跑（references/macos.md §2）
+- **`launchctl kickstart -k` 杀不死僵死的守护进程**：plist 主进程是 osascript 包装器，python 是它的孙进程，kickstart 只杀 osascript，僵死的 python 会继续占着 8765，新实例每秒报 `Address already in use` 重试到超时。处置：`pkill -f minitoo_status.py`（TERM 不行就 -9），launchd 的 KeepAlive 会自动重新拉起，不用手动 kickstart
 - macOS `blueutil --connect` 第一次只挂 ACL/AVRCP、A2DP 不起：`--disconnect` 再 `--connect` 一次才出现；且 macOS 会把音箱设成系统默认输出，用 SwitchAudioSource 切回去（references/macos.md §4–5）
 
 ## Verification
